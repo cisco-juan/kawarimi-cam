@@ -6,10 +6,11 @@ nativo de interfaz en Rust de los creadores de OpenCode.
 La versión 0.1 incluye **dos efectos: el Jutsu de Sustitución (変わり身の術)** y el **Jutsu de
 Clones de Sombra (影分身の術)**.
 
-> Forma un sello con la mano —dedos índice y medio extendidos y juntos, anular y meñique
-> flexionados— y mantenlo unos 0.35 s. Tras una nube de humo, un destello y una onda expansiva,
-> desapareces: un tronco de madera (o el objeto de sustitución elegido) ocupa tu lugar y la cámara
-> solo muestra la habitación detrás de ti.
+> Forma un sello con una sola mano visible —dedos índice y medio extendidos y juntos, anular y
+> meñique flexionados— y mantenlo unos 0.35 s (si hay dos manos en cuadro, solo cuenta el sello
+> de clones). Tras una nube de humo, un destello y una onda expansiva, desapareces: un tronco de
+> madera (o el objeto de sustitución elegido) ocupa tu lugar y la cámara solo muestra la
+> habitación detrás de ti.
 >
 > Cruza los dedos índice y medio de ambas manos formando una cruz (+) y mantenlos unos 0.4 s:
 > copias tuyas aparecen entre humo hasta llenar la pantalla y todo estalla en una nube.
@@ -78,8 +79,10 @@ imagen válida se muestra el error en el menú y el efecto recurre al tronco com
    Una señal de victoria con los dedos separados o una mano abierta puntúan cerca de 0. El
    reconocedor de clones (`CloneSealTracker`) detecta además el sello de dos manos cruzadas en
    forma de +: exige ambas manos con índice y medio extendidos y sus paquetes de dedos cruzados,
-   con un pestillo propio de 0.4 s; mientras ese sello está en juego, el sello de una sola mano
-   se suprime para que cada mitad de la cruz no dispare una sustitución.
+   con un pestillo propio de 0.4 s. El sello de una sola mano solo se evalúa cuando hay
+   exactamente una mano visible; con cero, dos o más manos en el encuadre el rastreador de
+   sustitución decae con una entrada vacía y la superposición del esqueleto no se ilumina como si
+   estuviera sellando, de modo que cada mitad de la cruz no dispara una sustitución.
 3. **Placa de fondo** (`background.rs`) — el efecto necesita la habitación sin ti. El modelo fija
    automáticamente un fotograma de escena vacía y, si la aplicación se inicia con tu figura ya en
    el encuadre, lanza una vez la cuenta atrás de 3 s de `Recapturar fondo`: sal del encuadre y el

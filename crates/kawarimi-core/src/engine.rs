@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::background::{complete_plate, BackgroundModel};
 use crate::effect::{Compositor, ComposeInput, KawarimiEffect};
 use crate::frame::{Mask, RgbFrame};
-use crate::gesture::{seal_features, CloneSealTracker, CloneSealUpdate, SealConfig, SealTracker, SealUpdate};
+use crate::gesture::{seal_features, CloneSealTracker, CloneSealUpdate, SealConfig, SealTracker, SealUpdate, MAX_HANDS};
 use crate::hand::Hand;
 use crate::matte::{MatteResult, MatteService};
 use crate::models::{HandLandmarker, Segmenter};
@@ -247,19 +247,26 @@ impl JutsuEngine {
         let hands: Vec<Hand> = self.hands.detect(&frame, opts.max_hands.max(1)).unwrap_or_default();
         self.last_hands_ms = t_hands.elapsed().as_secs_f32() * 1000.0;
 
-        // 2. Seal trackers. The two-hand clone seal runs first; while it is in play the
-        //    single-hand substitution tracker decays with an empty input so each hand of the
-        //    crossed pair cannot fire a substitution on its own (keep `per_hand` for the
-        //    skeleton overlay).
+        // 2. Seal trackers. The two-hand clone seal runs first and always sees every hand.
+        //    The single-hand substitution tracker only sees a hand when exactly one hand is
+        //    in frame: with zero, two (e.g. a crossed clone pair) or more hands it decays on
+        //    an empty input so each hand's two-finger shape cannot fire a substitution on its
+        //    own. `per_hand` is zeroed for the skeleton overlay unless exactly one hand is
+        //    present (clone-pair glow comes from `clone_seal` separately).
         let aspect = frame.width as f32 / frame.height.max(1) as f32;
         let clone_seal = self.clone_tracker.update(&hands, aspect, dt);
         let clone_gate = self.clone_tracker.cfg.gate;
-        let seal = if clone_seal_in_play(&clone_seal, clone_gate) {
-            let mut s = self.tracker.update(&[], aspect, dt);
-            s.per_hand = hands.iter().map(|h| seal_features(h, aspect).score).collect();
-            s
-        } else {
+        let single_hand = single_hand_seal_active(hands.len());
+        let seal = if single_hand && !clone_seal_in_play(&clone_seal, clone_gate) {
             self.tracker.update(&hands, aspect, dt)
+        } else {
+            let mut s = self.tracker.update(&[], aspect, dt);
+            s.per_hand = if single_hand {
+                hands.iter().take(MAX_HANDS).map(|h| seal_features(h, aspect).score).collect()
+            } else {
+                vec![0.0; hands.len().min(MAX_HANDS)]
+            };
+            s
         };
         let manual_sub = std::mem::take(&mut self.manual_trigger);
         let manual_clone = std::mem::take(&mut self.manual_clone_trigger);
@@ -387,6 +394,13 @@ impl JutsuEngine {
     }
 }
 
+/// True when the frame has exactly one hand, the only case where the single-hand substitution
+/// seal is allowed to run. Zero hands let the tracker decay; two or more hands (e.g. a crossed
+/// clone pair) must not let each hand's two-finger shape fire a substitution on its own.
+pub(crate) fn single_hand_seal_active(hands_seen: usize) -> bool {
+    hands_seen == 1
+}
+
 /// True when the two-hand clone seal is in play and the single-hand seal must yield. Both
 /// hands of a crossed pair individually look like the one-hand two-finger seal, so yield once
 /// the clone score starts approaching the gate (or is already sealing/latched).
@@ -473,5 +487,56 @@ mod tests {
         assert!(!clone_seal_in_play(&low, cfg.gate));
         assert!(clone_seal_in_play(&CloneSealUpdate { sealing: true, ..Default::default() }, cfg.gate));
         assert!(!clone_seal_in_play(&CloneSealUpdate::default(), cfg.gate));
+    }
+
+    #[test]
+    fn single_hand_seal_active_requires_exactly_one_hand() {
+        assert!(single_hand_seal_active(1));
+        assert!(!single_hand_seal_active(0));
+        assert!(!single_hand_seal_active(2));
+        assert!(!single_hand_seal_active(3));
+    }
+
+    #[test]
+    fn two_sealing_hands_do_not_fire_single_hand_seal_while_one_hand_does() {
+        let aspect = 640.0 / 480.0;
+        let cfg = SealConfig::default();
+        let dt = 1.0 / 30.0;
+        let seal_hand = demo_hand(true);
+        assert!(
+            seal_features(&seal_hand, aspect).score >= cfg.gate,
+            "demo seal hand must pass the single-hand gate on its own"
+        );
+
+        // Two sealing hands in frame: the single-hand tracker is fed an empty slice and decays
+        // without ever sealing or firing, even though either hand alone would pass the gate.
+        let pair = [seal_hand.clone(), seal_hand.clone()];
+        let mut pair_tracker = SealTracker::new(cfg);
+        let mut pair_update = SealUpdate::default();
+        for _ in 0..30 {
+            let feed: &[Hand] = if single_hand_seal_active(pair.len()) { &pair } else { &[] };
+            pair_update = pair_tracker.update(feed, aspect, dt);
+            assert!(!pair_update.sealing, "two hands must not seal: {pair_update:?}");
+            assert!(!pair_update.triggered, "two hands must not trigger: {pair_update:?}");
+        }
+        assert_eq!(pair_update.raw_score, 0.0);
+        assert_eq!(pair_update.score, 0.0);
+        assert_eq!(pair_update.progress, 0.0);
+        assert!(!pair_tracker.is_latched());
+
+        // One sealing hand in frame: the single-hand tracker runs and fires after the hold time.
+        let single = [seal_hand.clone()];
+        let mut single_tracker = SealTracker::new(cfg);
+        let mut single_update = SealUpdate::default();
+        let mut fired = false;
+        for _ in 0..30 {
+            let feed: &[Hand] = if single_hand_seal_active(single.len()) { &single } else { &[] };
+            single_update = single_tracker.update(feed, aspect, dt);
+            if single_update.triggered {
+                fired = true;
+            }
+        }
+        assert!(fired, "one hand should fire the single-hand seal: {single_update:?}");
+        assert!(single_update.sealing, "one hand should still be sealing: {single_update:?}");
     }
 }
