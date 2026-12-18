@@ -3,8 +3,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::Arc;
 
-use kawarimi_core::engine::Sensitivity;
 use rune::{AppHandle, NativeSurface, Pixels};
+
+use crate::settings::Settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneKind {
@@ -73,23 +74,23 @@ pub struct Controls {
     pub show_skeleton: AtomicBool,
     pub mirror: AtomicBool,
     pub sensitivity: AtomicU8,
+    pub substitution_kind: AtomicU8,
     pub trigger: AtomicBool,
     pub recapture: AtomicBool,
     pub retry_camera: AtomicBool,
 }
 
 impl Controls {
-    pub fn new() -> Self {
-        use std::sync::atomic::AtomicBool;
-        let c = Self {
-            show_skeleton: AtomicBool::new(true),
-            mirror: AtomicBool::new(true),
-            sensitivity: AtomicU8::new(Sensitivity::Normal.index()),
+    pub fn new(settings: &Settings) -> Self {
+        Self {
+            show_skeleton: AtomicBool::new(settings.show_skeleton),
+            mirror: AtomicBool::new(settings.mirror),
+            sensitivity: AtomicU8::new(settings.sensitivity.index()),
+            substitution_kind: AtomicU8::new(settings.substitution_kind.index()),
             trigger: AtomicBool::new(false),
             recapture: AtomicBool::new(false),
             retry_camera: AtomicBool::new(false),
-        };
-        c
+        }
     }
 }
 
@@ -98,11 +99,13 @@ pub struct State {
     pub surface: NativeSurface,
     pub controls: Arc<Controls>,
     pub hud: Hud,
-    pub show_skeleton: bool,
-    pub mirror: bool,
-    pub sensitivity: Sensitivity,
-    /// Procedural log sprite as RGBA pixels for the effect card icon.
-    pub log_pixels: Pixels,
+    /// Current user preferences (single source of truth for the UI; `Controls` mirrors them to
+    /// the worker thread and every change is persisted to disk).
+    pub settings: Settings,
+    /// True while the settings modal is open.
+    pub settings_open: bool,
+    /// Pre-rendered substitution sprites as RGBA pixels, indexed by `SubstitutionKind::index()`.
+    pub kind_pixels: Vec<Pixels>,
     /// Latest background plate thumbnail (from the worker).
     pub plate_thumb: Pixels,
     pub plate_thumb_serial: u64,
@@ -113,4 +116,13 @@ pub struct State {
     pub camera_index: u32,
     /// True for `--snap` / `--tree` / other Rune headless invocations.
     pub headless: bool,
+}
+
+impl State {
+    /// Persist the current preferences; failures are logged and never fatal.
+    pub fn persist_settings(&self) {
+        if let Err(e) = self.settings.save() {
+            eprintln!("{}", crate::i18n::save_failed(self.settings.language, Settings::path().display(), e));
+        }
+    }
 }

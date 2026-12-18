@@ -5,11 +5,12 @@ use kawarimi_core::demo::{demo_hand, DemoKit, DEMO_H, DEMO_W};
 use kawarimi_core::effect::{Compositor, ComposeInput, KawarimiEffect};
 use kawarimi_core::frame::RgbFrame;
 use kawarimi_core::gesture::{seal_features, SealUpdate};
+use kawarimi_core::sprites::SubstitutionKind;
 
 use crate::state::{Hud, SceneKind};
 
 /// Compose the demo frame for `kind` (640x480) using the real compositor.
-pub fn demo_scene_frame(kind: SceneKind) -> RgbFrame {
+pub fn demo_scene_frame(kind: SceneKind, substitution: SubstitutionKind) -> RgbFrame {
     let kit = DemoKit::new();
     let mut comp = Compositor::new();
     let mut out = RgbFrame::new(DEMO_W, DEMO_H);
@@ -35,7 +36,7 @@ pub fn demo_scene_frame(kind: SceneKind) -> RgbFrame {
         SceneKind::Kawarimi => {
             let hand = demo_hand(true);
             let (frame, mask) = kit.frame(Some(&hand));
-            let mut fx = KawarimiEffect::new();
+            let mut fx = KawarimiEffect::new().with_kind(substitution);
             fx.trigger_for_mask(&mask, 42);
             fx.t = 0.58;
             let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[], seal: None, plate: Some(&kit.plate), fx: &fx };

@@ -16,6 +16,7 @@ use crate::gesture::{SealConfig, SealTracker, SealUpdate};
 use crate::hand::Hand;
 use crate::matte::{MatteResult, MatteService};
 use crate::models::{HandLandmarker, Segmenter};
+use crate::sprites::SubstitutionKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sensitivity {
@@ -63,12 +64,19 @@ pub struct ProcessOptions {
     pub mirror: bool,
     pub show_skeleton: bool,
     pub sensitivity: Sensitivity,
+    pub substitution_kind: SubstitutionKind,
     pub max_hands: usize,
 }
 
 impl Default for ProcessOptions {
     fn default() -> Self {
-        Self { mirror: true, show_skeleton: true, sensitivity: Sensitivity::Normal, max_hands: 2 }
+        Self {
+            mirror: true,
+            show_skeleton: true,
+            sensitivity: Sensitivity::Normal,
+            substitution_kind: SubstitutionKind::Log,
+            max_hands: 2,
+        }
     }
 }
 
@@ -176,6 +184,9 @@ impl JutsuEngine {
         if opts.sensitivity != self.sensitivity {
             self.sensitivity = opts.sensitivity;
             self.tracker.cfg = opts.sensitivity.seal_config();
+        }
+        if opts.substitution_kind != self.effect.kind {
+            self.effect.set_kind(opts.substitution_kind);
         }
 
         // 0. Hand the frame to the matte thread (latest-wins); collect any newly finished matte.

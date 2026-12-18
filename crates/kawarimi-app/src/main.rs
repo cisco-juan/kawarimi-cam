@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 mod scenes;
+mod settings;
 mod state;
+mod i18n;
 mod ui;
 mod worker;
 
@@ -17,38 +19,41 @@ use kawarimi_core::engine::{probe_image_effect, JutsuEngine, Sensitivity};
 use kawarimi_core::frame::RgbFrame;
 use kawarimi_core::gesture::seal_features;
 use kawarimi_core::models::HandLandmarker;
-use kawarimi_core::sprites::LogSprite;
+use kawarimi_core::sprites::{SubstitutionKind, SubstitutionSprite};
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, NativeSurface, Pixels, Tx, WindowOptions};
 
+use crate::settings::Settings;
 use crate::state::{Controls, Hud, SceneKind, State};
 use crate::worker::WorkerConfig;
 
 const HELP: &str = "\
-Kawarimi Cam — jutsu camera effects built with Rune (anomalyco/rune)
+Kawarimi Cam — efectos de cámara jutsu creados con Rune (anomalyco/rune)
 
-USAGE:
-    kawarimi-cam [APP OPTIONS] [RUNE TOOLING OPTIONS]
+USO:
+    kawarimi-cam [OPCIONES DE LA APP] [OPCIONES DE HERRAMIENTAS DE RUNE]
 
-APP OPTIONS:
-    --demo                 Use the animated demo feed instead of the webcam
-    --camera <INDEX>       Webcam index to open (default: 0)
-    --analyze <IMAGE>...   Run hand landmarks + seal detection on image files, print JSON
-    --probe-image <IMAGE>  Render the substitution effect on a still image
-        --out <PNG>        Output path for --probe-image (default: kawarimi-probe.png)
-        --t <SECONDS>      Effect time for --probe-image (default: 0.58)
-    --capture <DIR>        Run the real camera pipeline without the UI for N seconds
-                           (auto-triggers the effect at 2.6 s) and save PNG stills + stats
-        --seconds <N>      Capture duration for --capture (default: 6.0)
-    -h, --help             Show this help
+OPCIONES DE LA APP:
+    --demo                 Usa el video de demostración animado en lugar de la cámara web
+    --camera <INDEX>       Índice de la cámara web que se abrirá (predeterminado: 0)
+    --analyze <IMAGE>...   Ejecuta la detección de manos y sellos sobre archivos de imagen e imprime JSON
+    --probe-image <IMAGE>  Renderiza el efecto de sustitución sobre una imagen fija
+        --out <PNG>        Ruta de salida para --probe-image (predeterminado: kawarimi-probe.png)
+        --t <SECONDS>      Instante del efecto para --probe-image (predeterminado: 0.58)
+    --capture <DIR>        Ejecuta el flujo real de cámara sin interfaz durante N segundos
+                           (activa el efecto automáticamente a los 2.6 s) y guarda PNG e informe
+        --seconds <N>      Duración de la captura para --capture (predeterminado: 6.0)
+    -h, --help             Muestra esta ayuda
 
-KEYS (windowed):
-    Space                  Trigger the substitution effect now
-    R                      Recapture the background plate (3 s countdown)
-    H                      Toggle the hand skeleton overlay
-    M                      Toggle camera mirroring
+TECLAS (ventana):
+    Space                  Activa el efecto de sustitución ahora
+    R                      Recaptura la placa de fondo (cuenta atrás de 3 s)
+    H                      Muestra u oculta la superposición del esqueleto de la mano
+    M                      Activa o desactiva el espejo de la cámara
+    ,                      Abre o cierra el menú de ajustes
+    Esc                    Cierra el menú de ajustes
 
-RUNE HEADLESS OPTIONS (debug builds):
+OPCIONES SIN INTERFAZ DE RUNE (compilaciones de depuración):
     --scene <live|seal|kawarimi|setup>
     --snap <PNG> [--at <SECONDS>] [--scale <N>] [--tree <JSON>] [--list-scenes]
 ";
@@ -71,7 +76,7 @@ fn main() {
             "--demo" => demo = true,
             "--capture" => {
                 let Some(dir) = raw.get(i + 1).cloned() else {
-                    eprintln!("--capture needs an output directory");
+                    eprintln!("--capture necesita un directorio de salida");
                     std::process::exit(2);
                 };
                 i += 1;
@@ -89,7 +94,7 @@ fn main() {
                     match v.parse::<u32>() {
                         Ok(n) => camera_index = n,
                         Err(_) => {
-                            eprintln!("--camera expects an index, got {v:?}");
+                            eprintln!("--camera espera un índice, se recibió {v:?}");
                             std::process::exit(2);
                         }
                     }
@@ -102,14 +107,14 @@ fn main() {
                     paths.push(raw[i].clone());
                 }
                 if paths.is_empty() {
-                    eprintln!("--analyze needs at least one image path");
+                    eprintln!("--analyze necesita al menos una ruta de imagen");
                     std::process::exit(2);
                 }
                 std::process::exit(run_analyze(&paths));
             }
             "--probe-image" => {
                 let Some(path) = raw.get(i + 1).cloned() else {
-                    eprintln!("--probe-image needs an image path");
+                    eprintln!("--probe-image necesita una ruta de imagen");
                     std::process::exit(2);
                 };
                 i += 1;
@@ -143,10 +148,16 @@ fn main() {
 
     let headless = is_headless(&passthrough);
 
-    let controls = Arc::new(Controls::new());
-    let initial_mirror = !demo;
-    controls.mirror.store(initial_mirror, Ordering::Relaxed);
-    let log_pixels = Pixels::from_rgba(384, 384, LogSprite::build().to_rgba8());
+    // Load persisted preferences before creating State/Controls so they apply from the first frame.
+    let settings = Settings::load();
+    let controls = Arc::new(Controls::new(&settings));
+    let kind_pixels: Vec<Pixels> = SubstitutionKind::ALL
+        .iter()
+        .map(|kind| {
+            let sprite = SubstitutionSprite::build_kind(*kind);
+            Pixels::from_rgba(sprite.width, sprite.height, sprite.to_rgba8())
+        })
+        .collect();
     let surface = NativeSurface::new();
     let controls_for_init = controls.clone();
 
@@ -185,10 +196,9 @@ fn main() {
         surface: surface_for_init,
         controls: controls_for_init,
         hud: Hud { source: if demo { "Demo feed".into() } else { format!("Camera {camera_index}") }, demo, ..Hud::default() },
-        show_skeleton: true,
-        mirror: initial_mirror,
-        sensitivity: Sensitivity::Normal,
-        log_pixels,
+        settings,
+        settings_open: false,
+        kind_pixels,
         plate_thumb: Pixels::new(),
         plate_thumb_serial: 0,
         scene: None,
@@ -208,10 +218,11 @@ fn is_headless(args: &[String]) -> bool {
 
 fn apply_scene(s: &mut State, kind: SceneKind) {
     s.scene = Some(kind);
+    s.settings_open = false;
     s.hud = scenes::hud_for_scene(kind);
-    s.show_skeleton = true;
-    s.mirror = false;
-    s.sensitivity = Sensitivity::Normal;
+    s.settings.show_skeleton = true;
+    s.settings.mirror = false;
+    s.settings.sensitivity = Sensitivity::Normal;
     s.controls.show_skeleton.store(true, Ordering::Relaxed);
     s.controls.mirror.store(false, Ordering::Relaxed);
     s.controls.sensitivity.store(Sensitivity::Normal.index(), Ordering::Relaxed);
@@ -222,7 +233,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
     if is_static {
         s.surface.set_waker(waker);
         let kind = s.scene.unwrap_or(SceneKind::Live);
-        let frame = scenes::demo_scene_frame(kind);
+        let frame = scenes::demo_scene_frame(kind, s.settings.substitution_kind);
         push_frame(&s.surface, &frame, 1);
         if s.hud.plate_locked {
             s.plate_thumb = Pixels::from_rgba(160, 120, scenes::demo_plate_thumb());
@@ -248,7 +259,23 @@ fn push_frame(surface: &NativeSurface, frame: &RgbFrame, serial: u64) {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    if s.headless || s.scene.is_some() || s.hud.cam_error.is_some() && s.hud.model_error.is_some() {
+    if s.headless || s.scene.is_some() {
+        return false;
+    }
+    // The settings modal is a light keyboard mode: `,` toggles it and Esc closes it.
+    if let Key::Text(t) = &ev.key {
+        if t == "," {
+            s.settings_open = !s.settings_open;
+            return true;
+        }
+    }
+    if s.settings_open {
+        if matches!(&ev.key, Key::Escape) {
+            s.settings_open = false;
+        }
+        return true;
+    }
+    if s.hud.cam_error.is_some() && s.hud.model_error.is_some() {
         return false;
     }
     match &ev.key {
@@ -263,13 +290,15 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("h") => {
-            s.show_skeleton = !s.show_skeleton;
-            s.controls.show_skeleton.store(s.show_skeleton, Ordering::Relaxed);
+            s.settings.show_skeleton = !s.settings.show_skeleton;
+            s.controls.show_skeleton.store(s.settings.show_skeleton, Ordering::Relaxed);
+            s.persist_settings();
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("m") => {
-            s.mirror = !s.mirror;
-            s.controls.mirror.store(s.mirror, Ordering::Relaxed);
+            s.settings.mirror = !s.settings.mirror;
+            s.controls.mirror.store(s.settings.mirror, Ordering::Relaxed);
+            s.persist_settings();
             true
         }
         _ => false,
@@ -288,7 +317,7 @@ fn run_analyze(paths: &[String]) -> i32 {
     let mut det = match HandLandmarker::new(4) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("model error: {e}");
+            eprintln!("error del modelo: {e}");
             return 1;
         }
     };
@@ -406,19 +435,25 @@ fn run_capture(dir: &str, camera_index: u32, demo: bool, seconds: f32) -> i32 {
     let mut cam = match CameraFeed::open(camera_index) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("camera error: {e}");
+            eprintln!("error de cámara: {e}");
             return 1;
         }
     };
-    println!("camera {}x{} opened", cam.width, cam.height);
+    println!("cámara {}x{} abierta", cam.width, cam.height);
     let mut engine = match JutsuEngine::new(2, 4, cam.width as usize, cam.height as usize) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("engine error: {e}");
+            eprintln!("error del motor: {e}");
             return 1;
         }
     };
-    let opts = ProcessOptions { mirror: false, show_skeleton: true, sensitivity: Sensitivity::Normal, max_hands: 2 };
+    let opts = ProcessOptions {
+        mirror: false,
+        show_skeleton: true,
+        sensitivity: Sensitivity::Normal,
+        substitution_kind: SubstitutionKind::Log,
+        max_hands: 2,
+    };
     let start = Instant::now();
     let mut last = start;
     let mut last_log = start;
@@ -442,7 +477,7 @@ fn run_capture(dir: &str, camera_index: u32, demo: bool, seconds: f32) -> i32 {
         let frame = match cam.next_frame() {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("camera frame error: {e}");
+                eprintln!("error de fotograma de cámara: {e}");
                 break;
             }
         };
@@ -498,7 +533,7 @@ fn run_capture(dir: &str, camera_index: u32, demo: bool, seconds: f32) -> i32 {
                 out.hands_seen, out.seal.score, out.effect_active, out.effect_t, out.coverage, out.hands_ms, out.seg_ms
             );
             if out.triggered {
-                println!("  -> substitution triggered (hand seal or manual request)");
+                println!("  -> sustitución activada (sello de mano o solicitud manual)");
             }
         }
     }
@@ -531,7 +566,7 @@ fn run_probe_image(path: &str, out_path: &str, t: f32) -> i32 {
     let mut engine = match JutsuEngine::new(4, 4, w, h) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("engine error: {e}");
+            eprintln!("error del motor: {e}");
             return 1;
         }
     };
@@ -540,7 +575,7 @@ fn run_probe_image(path: &str, out_path: &str, t: f32) -> i32 {
             let rgb = match image::RgbImage::from_raw(out.width as u32, out.height as u32, out.data.clone()) {
                 Some(i) => i,
                 None => {
-                    eprintln!("bad frame size");
+                    eprintln!("tamaño de fotograma no válido");
                     return 1;
                 }
             };
@@ -562,7 +597,7 @@ fn run_probe_image(path: &str, out_path: &str, t: f32) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("probe error: {e}");
+            eprintln!("error de sonda: {e}");
             1
         }
     }

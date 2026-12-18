@@ -4,12 +4,15 @@
 use std::sync::atomic::Ordering;
 
 use kawarimi_core::engine::Sensitivity;
+use kawarimi_core::sprites::SubstitutionKind;
 use rune::tok::motion;
 use rune::{
     canvas, col, el, row, text, Color, Cx, El, Family, Gradient, LineCap, Shape, SurfaceFit,
     TextStyle,
 };
 
+use crate::i18n;
+use crate::settings::{Language, Settings};
 use crate::state::{SceneKind, State};
 
 // Fixed layout geometry (window 1200x760).
@@ -97,6 +100,17 @@ fn refresh_shape(color: Color) -> Shape {
         .view_box(16.0, 16.0)
 }
 
+fn settings_shape(color: Color) -> Shape {
+    Shape::new()
+        .stroke_svg("M3 6 H21", 1.6, LineCap::Round, color)
+        .stroke_svg("M3 12 H21", 1.6, LineCap::Round, color)
+        .stroke_svg("M3 18 H21", 1.6, LineCap::Round, color)
+        .stroke_svg("M8 3.4 V8.6", 2.4, LineCap::Round, color)
+        .stroke_svg("M15 9.4 V14.6", 2.4, LineCap::Round, color)
+        .stroke_svg("M10 15.4 V20.6", 2.4, LineCap::Round, color)
+        .view_box(24.0, 24.0)
+}
+
 fn logo_mark(size: f32) -> El {
     let pad = size * 0.23;
     el()
@@ -179,7 +193,16 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .radial_gradient([0.12, 0.0], 720.0, [(0.0, rgba(255, 140, 50, 0.13)), (0.55, rgba(255, 120, 40, 0.035)), (1.0, rgba(255, 120, 40, 0.0))])
         .child(main_column(s))
         .child(sidebar(s));
-    root
+    if !s.settings_open {
+        return root;
+    }
+    el()
+        .key("app-root")
+        .w_full()
+        .h_full()
+        .fill(BG)
+        .child(root)
+        .child(settings_modal(s))
 }
 
 fn main_column(s: &State) -> El {
@@ -206,10 +229,13 @@ fn stage(s: &State) -> El {
     );
 
     let hud = &s.hud;
+    let lang = s.settings.language;
+    let strs = i18n::strings(lang);
 
     // Top chips row (over the video).
-    let live_label = if hud.demo { "DEMO FEED" } else { "LIVE CAM" };
+    let live_label = if hud.demo { strs.demo_feed_upper } else { strs.live_cam };
     let live_color = if hud.demo { AMBER } else { RED };
+    let hands_label = format!("{} {}", hud.hands, if hud.hands == 1 { strs.hand_singular } else { strs.hand_plural });
     let mut top = row().key("top-chips").absolute(0.0, 0.0).w_full().px(16.0).py(14.0).center_y();
     top = top.child(
         row()
@@ -236,7 +262,7 @@ fn stage(s: &State) -> El {
             .fill(rgba(8, 10, 15, 0.66))
             .border(1.0, rgba(255, 255, 255, 0.12))
             .backdrop_blur(14.0)
-            .child(text(format!("{} HAND{}", hud.hands, if hud.hands == 1 { "" } else { "S" })).font(mono(10.0, 700.0, 1.3)).color(if hud.hands > 0 { TEXT } else { MUTED }))
+            .child(text(hands_label).font(mono(10.0, 700.0, 1.3)).color(if hud.hands > 0 { TEXT } else { MUTED }))
             .child(el().size(3.0, 3.0).radius(1.5).fill(FAINT))
             .child(text(format!("{} · {:.0} FPS", hud.camera_label, hud.fps.max(0.0))).font(mono(10.0, 600.0, 1.1)).color(MUTED)),
     );
@@ -267,8 +293,8 @@ fn stage(s: &State) -> El {
                     .child(canvas(seal_shape(AMBER)).key("hint-seal-icon").size(20.0, 20.0)),
             )
             .child(
-                col().gap(2.0).child(overline("Hand seal · kawarimi", AMBER)).child(
-                    text("Press index + middle fingers together, curl ring + pinky · hold 0.35s").font(body(12.5, 500.0)).color(hint_color),
+                col().gap(2.0).child(overline(strs.hand_seal_overline, AMBER)).child(
+                    text(strs.hand_seal_hint).font(body(12.5, 500.0)).color(hint_color),
                 ),
             );
         stage = stage.child(hint);
@@ -279,6 +305,7 @@ fn stage(s: &State) -> El {
         let progress = hud.seal_progress.clamp(0.0, 1.0);
         let bar_w = 300.0f32;
         let pct = (progress * 100.0).round() as u32;
+        let seal_label = if progress >= 0.999 { strs.seal_locked } else { strs.seal_hold };
         let meter = col()
             .key("seal-meter")
             .absolute(STAGE_W - 18.0 - 340.0, STAGE_H - 18.0 - 72.0)
@@ -292,7 +319,7 @@ fn stage(s: &State) -> El {
             .child(
                 row().w_full().center_y().gap(8.0)
                     .child(el().size(6.0, 6.0).radius(3.0).fill(AMBER))
-                    .child(text(if progress >= 0.999 { "SEAL LOCKED — CASTING" } else { "SEAL RECOGNIZED — HOLD" }).font(mono(9.5, 700.0, 1.5)).color(AMBER))
+                    .child(text(seal_label).font(mono(9.5, 700.0, 1.5)).color(AMBER))
                     .child(el().grow(1.0))
                     .child(text(format!("{pct}%")).font(mono(11.0, 700.0, 0.6)).color(TEXT)),
             )
@@ -314,15 +341,16 @@ fn stage(s: &State) -> El {
             .center()
             .gap(4.0)
             .fill(rgba(5, 7, 11, 0.62))
-            .child(overline("Recapturing background", AMBER))
+            .child(overline(strs.countdown_overline, AMBER))
             .child(text(format!("{:.1}", t.max(0.0))).font(display(96.0, 800.0, -2.0)).color(TEXT).text_shadow(0.0, 8.0, 24.0, rgba(0, 0, 0, 0.55)))
-            .child(text("Step out of frame — hold still").font(body(14.0, 550.0)).color(TEXT))
-            .child(text("The first empty frame locks as the new clean plate").font(body(12.0, 450.0)).color(MUTED));
+            .child(text(strs.countdown_directions).font(body(14.0, 550.0)).color(TEXT))
+            .child(text(strs.countdown_note).font(body(12.0, 450.0)).color(MUTED));
         stage = stage.child(overlay);
     }
 
     // "KAWARIMI!" banner while the substitution plays.
     if hud.effect_active {
+        let banner_sub = i18n::banner_subtitle(lang, s.settings.substitution_kind);
         let banner = col()
             .key("banner")
             .absolute(0.0, 108.0)
@@ -346,7 +374,11 @@ fn stage(s: &State) -> El {
                     .radius(13.0)
                     .fill(rgba(10, 8, 5, 0.72))
                     .border(1.0, AMBER.alpha(0.45))
-                    .child(text("SUBSTITUTION JUTSU · TARGET REPLACED WITH LOG").font(mono(9.5, 700.0, 1.6)).color(AMBER)),
+                    .child(
+                        text(banner_sub)
+                        .font(mono(9.5, 700.0, 1.6))
+                        .color(AMBER),
+                    ),
             );
         stage = stage.child(banner);
     }
@@ -363,10 +395,10 @@ fn stage(s: &State) -> El {
                 .radius(18.0)
                 .fill(PANEL)
                 .border(1.0, RED.alpha(0.45))
-                .child(overline("Camera unavailable", RED))
-                .child(text("Could not start the webcam").font(display(20.0, 700.0, 0.0)).color(TEXT))
+                .child(overline(strs.camera_error_overline, RED))
+                .child(text(strs.camera_error_title).font(display(20.0, 700.0, 0.0)).color(TEXT))
                 .child(text(msg).font(mono(11.0, 500.0, 0.2)).color(MUTED))
-                .child(text("Check the camera cable / permissions, then retry — or launch with --demo for the animated demo feed.").font(body(12.5, 450.0)).color(MUTED).w_full().wrap())
+                .child(text(strs.camera_error_hint).font(body(12.5, 450.0)).color(MUTED).w_full().wrap())
                 .child(
                     el()
                         .key("retry-camera")
@@ -376,7 +408,7 @@ fn stage(s: &State) -> El {
                         .center()
                         .radius(10.0)
                         .fill(AMBER)
-                        .child(text("Retry camera").font(body(13.0, 700.0)).color(INK))
+                        .child(text(strs.retry_camera).font(body(13.0, 700.0)).color(INK))
                         .on_press(|s: &mut State| {
                             s.controls.retry_camera.store(true, Ordering::Relaxed);
                         }),
@@ -396,8 +428,8 @@ fn stage(s: &State) -> El {
                 .radius(18.0)
                 .fill(PANEL)
                 .border(1.0, RED.alpha(0.45))
-                .child(overline("Model error", RED))
-                .child(text("On-device models did not load").font(display(20.0, 700.0, 0.0)).color(TEXT))
+                .child(overline(strs.model_error_overline, RED))
+                .child(text(strs.model_error_title).font(display(20.0, 700.0, 0.0)).color(TEXT))
                 .child(text(msg).font(mono(11.0, 500.0, 0.2)).color(MUTED)),
         );
         stage = stage.child(overlay);
@@ -422,15 +454,18 @@ fn divider() -> El {
 
 fn metrics_bar(s: &State) -> El {
     let hud = &s.hud;
+    let lang = s.settings.language;
+    let strs = i18n::strings(lang);
     let hands_accent = if hud.hands > 0 { TEXT } else { MUTED };
     let score = hud.seal_score.clamp(0.0, 1.0);
-    let hands_cell = metric_cell("Hands", format!("{}", hud.hands), if hud.hands == 1 { "tracked" } else { "tracked" }, hands_accent);
+    let tracked = if hud.hands == 1 { strs.metric_tracked_singular } else { strs.metric_tracked_plural };
+    let hands_cell = metric_cell(strs.metric_hands, format!("{}", hud.hands), tracked, hands_accent);
 
     let score_bar_w = 74.0f32;
     let score_cell = col()
         .gap(3.0)
         .grow(1.0)
-        .child(overline("Seal score", FAINT))
+        .child(overline(strs.metric_seal_score, FAINT))
         .child(
             row().center_y().gap(8.0)
                 .child(text(format!("{score:.2}")).font(display(19.0, 700.0, 0.0)).color(if hud.sealing { AMBER } else { TEXT }))
@@ -442,13 +477,13 @@ fn metrics_bar(s: &State) -> El {
         );
 
     let perf_sub = if hud.demo {
-        "demo feed".to_string()
+        strs.demo_feed_lower.to_string()
     } else {
-        format!("hands {:.1} ms · matte {:.0} ms", hud.hands_ms, hud.seg_ms)
+        i18n::pipeline_stats(lang, hud.hands_ms, hud.seg_ms)
     };
-    let perf_cell = metric_cell("Pipeline", format!("{:.0} fps", hud.fps.max(0.0)), &perf_sub, TEXT);
-    let source_sub = format!("{} · on-device", hud.camera_label);
-    let source_cell = metric_cell("Source", hud.source.clone(), &source_sub, if hud.demo { AMBER } else { GREEN });
+    let perf_cell = metric_cell(strs.metric_pipeline, format!("{:.0} fps", hud.fps.max(0.0)), &perf_sub, TEXT);
+    let source_sub = i18n::source_sub(lang, &hud.camera_label);
+    let source_cell = metric_cell(strs.metric_source, i18n::source_label(lang, &hud.source), &source_sub, if hud.demo { AMBER } else { GREEN });
 
     row()
         .key("metrics")
@@ -479,14 +514,42 @@ fn sidebar(s: &State) -> El {
         .w(SIDEBAR_W)
         .h_full()
         .gap(10.0)
-        .child(brand_block())
+        .child(brand_block(s))
         .child(effect_card(s))
         .child(plate_card(s))
         .child(controls_card(s))
+        .child(el().grow(1.0))
+        .child(settings_entry_button(s))
         .child(footer_row(s))
 }
 
-fn brand_block() -> El {
+fn settings_entry_button(s: &State) -> El {
+    let strs = i18n::strings(s.settings.language);
+    row()
+        .key("settings-open-btn")
+        .role("button")
+        .label(strs.open_settings_a11y)
+        .focusable(true)
+        .w_full()
+        .h(34.0)
+        .center_y()
+        .gap(8.0)
+        .px(12.0)
+        .radius(10.0)
+        .fill(PANEL)
+        .border(1.0, BORDER)
+        .motion(motion::SNAPPY)
+        .on_press(|s: &mut State| {
+            s.settings_open = true;
+        })
+        .child(canvas(settings_shape(MUTED)).size(15.0, 15.0))
+        .child(text(strs.settings_entry).font(body(12.5, 600.0)).color(TEXT))
+        .child(el().grow(1.0))
+        .child(keycap(","))
+}
+
+fn brand_block(s: &State) -> El {
+    let strs = i18n::strings(s.settings.language);
     row()
         .key("brand")
         .w_full()
@@ -499,7 +562,7 @@ fn brand_block() -> El {
                 text("KAWARIMI CAM").font(display(22.0, 800.0, 0.3)).color(TEXT),
             ).child(
                 row().gap(8.0).center_y()
-                    .child(text("JUTSU CAMERA EFFECTS").font(mono(9.5, 700.0, 1.8)).color(AMBER))
+                    .child(text(strs.brand_subtitle).font(mono(9.5, 700.0, 1.8)).color(AMBER))
                     .child(el().grow(1.0))
                     .child(text("変わり身").font(cjk(12.0, 600.0, 1.5)).color(MUTED)),
             ),
@@ -508,26 +571,30 @@ fn brand_block() -> El {
 
 fn effect_card(s: &State) -> El {
     let hud = &s.hud;
+    let lang = s.settings.language;
+    let strs = i18n::strings(lang);
+    let kind = s.settings.substitution_kind;
     let (status_label, status_color) = if hud.effect_active {
-        ("CASTING", AMBER)
+        (strs.status_casting, AMBER)
     } else if hud.sealing {
-        ("SEALING", AMBER)
+        (strs.status_sealing, AMBER)
     } else {
-        ("ARMED", GREEN)
+        (strs.status_armed, GREEN)
     };
-    let log_icon = el()
-        .key("log-icon")
+    let kind_icon = el()
+        .key("effect-icon")
         .size(72.0, 72.0)
         .radius(14.0)
         .fill(PANEL_2)
         .border(1.0, BORDER)
         .center()
-        .child(el().key("log-pixels").size(62.0, 62.0).pixels_fit(&s.log_pixels, SurfaceFit::Fit));
+        .child(el().key("effect-pixels").size(62.0, 62.0).pixels_fit(&s.kind_pixels[kind.index() as usize], SurfaceFit::Fit));
+    let kind_desc = i18n::effect_desc(lang, kind);
 
     panel_card("effect-card")
         .child(
             row().w_full().center_y()
-                .child(overline("Active effect", FAINT))
+                .child(overline(strs.effect_overline, FAINT))
                 .child(el().grow(1.0))
                 .child(status_pill(status_label, status_color)),
         )
@@ -536,32 +603,34 @@ fn effect_card(s: &State) -> El {
                 .child(
                     col().gap(2.0).grow(1.0).min_w(0.0)
                         .child(row().gap(6.0).center_y().child(text("01").font(mono(10.0, 700.0, 1.2)).color(AMBER)).child(el().w(18.0).h(1.0).fill(AMBER.alpha(0.55))).child(text("変わり身の術").font(cjk(10.5, 600.0, 1.5)).color(MUTED)))
-                        .child(text("Substitution Jutsu").font(display(20.0, 750.0, 0.0)).color(TEXT))
-                        .child(text("Seal with two fingers and hold. Poof — you vanish and a log takes your place, leaving only the room behind.").font(body(12.0, 450.0).lh(17.0)).color(MUTED).w_full().wrap()),
+                        .child(text(strs.effect_title).font(display(20.0, 750.0, 0.0)).color(TEXT))
+                        .child(text(kind_desc).font(body(12.0, 450.0).lh(17.0)).color(MUTED).w_full().wrap()),
                 )
-                .child(log_icon),
+                .child(kind_icon),
         )
         .child(
             row().w_full().center_y().gap(6.0)
-                .child(text("SEAL").font(mono(8.5, 700.0, 1.4)).color(FAINT))
+                .child(text(strs.step_seal).font(mono(8.5, 700.0, 1.4)).color(FAINT))
                 .child(el().w(10.0).h(1.0).fill(BORDER))
-                .child(text("HOLD 0.35s").font(mono(8.5, 700.0, 1.0)).color(FAINT))
+                .child(text(strs.step_hold).font(mono(8.5, 700.0, 1.0)).color(FAINT))
                 .child(el().w(10.0).h(1.0).fill(BORDER))
-                .child(text("POOF").font(mono(8.5, 700.0, 1.4)).color(FAINT))
+                .child(text(strs.step_poof).font(mono(8.5, 700.0, 1.4)).color(FAINT))
                 .child(el().grow(1.0)),
         )
 }
 
 fn plate_card(s: &State) -> El {
     let hud = &s.hud;
+    let lang = s.settings.language;
+    let strs = i18n::strings(lang);
     let (state_label, state_color) = if hud.countdown.is_some() {
-        ("CAPTURING", AMBER)
+        (strs.plate_state_capturing, AMBER)
     } else if hud.plate_locked && hud.plate_clean {
-        ("LOCKED · CLEAN", GREEN)
+        (strs.plate_state_locked_clean, GREEN)
     } else if hud.plate_locked {
-        ("LOCKED · PARTIAL", AMBER)
+        (strs.plate_state_locked_partial, AMBER)
     } else {
-        ("WAITING", FAINT)
+        (strs.plate_state_waiting, FAINT)
     };
 
     let thumb_inner: El = if s.plate_thumb_serial > 0 {
@@ -569,7 +638,7 @@ fn plate_card(s: &State) -> El {
     } else {
         col().key("plate-empty").size(104.0, 78.0).center().gap(2.0)
             .child(canvas(swirl_shape(FAINT)).size(20.0, 20.0))
-            .child(text("NO PLATE").font(mono(8.0, 700.0, 1.2)).color(FAINT))
+            .child(text(strs.plate_none).font(mono(8.0, 700.0, 1.2)).color(FAINT))
     };
     let thumb = el()
         .key("plate-thumb-box")
@@ -581,30 +650,31 @@ fn plate_card(s: &State) -> El {
         .child(thumb_inner);
 
     let (title, desc) = if hud.countdown.is_some() {
-        ("Recapturing the room".to_string(), "Step out of frame. The first empty frame becomes the clean plate.".to_string())
+        (strs.plate_recapturing_title.to_string(), strs.plate_recapturing_desc.to_string())
     } else if hud.plate_locked && hud.plate_clean {
-        ("Clean plate ready".to_string(), "The room without you. Revealed behind the log when the jutsu fires.".to_string())
+        (
+            strs.plate_clean_title.to_string(),
+            i18n::plate_clean_desc(lang, s.settings.substitution_kind),
+        )
     } else if hud.plate_locked {
         (
-            "Partial plate locked".to_string(),
-            format!(
-                "{:.0}% of the room observed; the rest was reconstructed from the wall colours. Press R and step out for a pixel-perfect plate.",
-                hud.plate_coverage * 100.0
-            ),
+            strs.plate_partial_title.to_string(),
+            i18n::plate_partial_desc(lang, hud.plate_coverage * 100.0),
         )
     } else if hud.demo {
-        ("Demo plate ready".to_string(), "The animated demo feed uses the illustrated room as its clean plate.".to_string())
+        (strs.plate_demo_title.to_string(), strs.plate_demo_desc.to_string())
     } else {
-        ("Waiting for a clean frame".to_string(), format!("{:.0}% collected. Press R and step out of frame so the room is captured without you.", hud.plate_coverage * 100.0))
+        (strs.plate_waiting_title.to_string(), i18n::plate_waiting_desc(lang, hud.plate_coverage * 100.0))
     };
     let cov = hud.plate_coverage.clamp(0.0, 1.0);
     let cov_w = 150.0f32;
     let can_recapture = hud.cam_error.is_none();
+    let recapture_label = if hud.plate_locked { strs.recapture_btn } else { strs.capture_btn };
 
     panel_card("plate-card")
         .child(
             row().w_full().center_y()
-                .child(overline("Background plate", FAINT))
+                .child(overline(strs.plate_overline, FAINT))
                 .child(el().grow(1.0))
                 .child(row().center_y().gap(5.0).child(el().size(6.0, 6.0).radius(3.0).fill(state_color)).child(text(state_label).font(mono(9.0, 700.0, 1.1)).color(state_color))),
         )
@@ -637,7 +707,7 @@ fn plate_card(s: &State) -> El {
                         .border(1.0, BORDER)
                         .opacity(if can_recapture { 1.0 } else { 0.45 })
                         .child(canvas(refresh_shape(if can_recapture { TEXT } else { FAINT })).size(14.0, 14.0))
-                        .child(text(if hud.plate_locked { "Recapture background" } else { "Capture background" }).font(body(12.5, 600.0)).color(if can_recapture { TEXT } else { FAINT }))
+                        .child(text(recapture_label).font(body(12.5, 600.0)).color(if can_recapture { TEXT } else { FAINT }))
                         .on_press(|s: &mut State| {
                             s.controls.recapture.store(true, Ordering::Relaxed);
                         }),
@@ -661,50 +731,72 @@ fn seg_button(key: &str, label: &str, selected: bool, sens: Sensitivity) -> El {
         .motion(motion::SNAPPY)
         .child(text(label).font(body(11.5, if selected { 700.0 } else { 550.0 })).color(if selected { INK } else { MUTED }))
         .on_press(move |s: &mut State| {
-            s.sensitivity = sens;
-            s.controls.sensitivity.store(sens.index(), Ordering::Relaxed);
+            if s.settings.sensitivity != sens {
+                s.settings.sensitivity = sens;
+                s.controls.sensitivity.store(sens.index(), Ordering::Relaxed);
+                s.persist_settings();
+            }
         })
 }
 
 fn toggle_skeleton(s: &mut State) {
-    s.show_skeleton = !s.show_skeleton;
-    s.controls.show_skeleton.store(s.show_skeleton, Ordering::Relaxed);
+    s.settings.show_skeleton = !s.settings.show_skeleton;
+    s.controls.show_skeleton.store(s.settings.show_skeleton, Ordering::Relaxed);
+    s.persist_settings();
 }
 
 fn toggle_mirror(s: &mut State) {
-    s.mirror = !s.mirror;
-    s.controls.mirror.store(s.mirror, Ordering::Relaxed);
+    s.settings.mirror = !s.settings.mirror;
+    s.controls.mirror.store(s.settings.mirror, Ordering::Relaxed);
+    s.persist_settings();
+}
+
+fn select_kind(s: &mut State, kind: SubstitutionKind) {
+    if s.settings.substitution_kind != kind {
+        s.settings.substitution_kind = kind;
+        s.controls.substitution_kind.store(kind.index(), Ordering::Relaxed);
+        s.persist_settings();
+    }
+}
+
+fn select_language(s: &mut State, language: Language) {
+    if s.settings.language != language {
+        s.settings.language = language;
+        s.persist_settings();
+    }
 }
 
 fn controls_card(s: &State) -> El {
-    let sens = s.sensitivity;
+    let lang = s.settings.language;
+    let strs = i18n::strings(lang);
+    let sens = s.settings.sensitivity;
     panel_card("controls-card")
-        .child(row().w_full().center_y().child(overline("Controls", FAINT)))
+        .child(row().w_full().center_y().child(overline(strs.controls_overline, FAINT)))
         .child(
             row().w_full().center_y().gap(10.0)
-                .child(col().gap(1.0).grow(1.0).child(text("Hand skeleton").font(body(13.0, 600.0)).color(TEXT)).child(text("21 landmarks + seal ring").font(body(11.0, 450.0)).color(MUTED)))
-                .child(toggle_switch("sw-skeleton", s.show_skeleton, "Show hand skeleton", toggle_skeleton)),
+                .child(col().gap(1.0).grow(1.0).child(text(strs.skeleton_title).font(body(13.0, 600.0)).color(TEXT)).child(text(strs.skeleton_sub).font(body(11.0, 450.0)).color(MUTED)))
+                .child(toggle_switch("sw-skeleton", s.settings.show_skeleton, strs.skeleton_toggle_a11y, toggle_skeleton)),
         )
         .child(
             row().w_full().center_y().gap(10.0)
-                .child(col().gap(1.0).grow(1.0).child(text("Mirror camera").font(body(13.0, 600.0)).color(TEXT)).child(text("Selfie view of the feed").font(body(11.0, 450.0)).color(MUTED)))
-                .child(toggle_switch("sw-mirror", s.mirror, "Mirror camera", toggle_mirror)),
+                .child(col().gap(1.0).grow(1.0).child(text(strs.mirror_title).font(body(13.0, 600.0)).color(TEXT)).child(text(strs.mirror_sub).font(body(11.0, 450.0)).color(MUTED)))
+                .child(toggle_switch("sw-mirror", s.settings.mirror, strs.mirror_toggle_a11y, toggle_mirror)),
         )
         .child(
             row().w_full().center_y().gap(10.0)
-                .child(col().gap(1.0).grow(1.0).child(text("Seal sensitivity").font(body(13.0, 600.0)).color(TEXT)).child(text("How strict the gesture gate is").font(body(11.0, 450.0)).color(MUTED)))
+                .child(col().gap(1.0).grow(1.0).child(text(strs.sensitivity_title).font(body(13.0, 600.0)).color(TEXT)).child(text(strs.sensitivity_sub).font(body(11.0, 450.0)).color(MUTED)))
                 .child(
                     row().w(146.0).gap(4.0)
-                        .child(seg_button("sens-easy", "Easy", sens == Sensitivity::Easy, Sensitivity::Easy))
-                        .child(seg_button("sens-normal", "Normal", sens == Sensitivity::Normal, Sensitivity::Normal))
-                        .child(seg_button("sens-strict", "Strict", sens == Sensitivity::Strict, Sensitivity::Strict)),
+                        .child(seg_button("sens-easy", i18n::sensitivity_label(lang, Sensitivity::Easy), sens == Sensitivity::Easy, Sensitivity::Easy))
+                        .child(seg_button("sens-normal", i18n::sensitivity_label(lang, Sensitivity::Normal), sens == Sensitivity::Normal, Sensitivity::Normal))
+                        .child(seg_button("sens-strict", i18n::sensitivity_label(lang, Sensitivity::Strict), sens == Sensitivity::Strict, Sensitivity::Strict)),
                 ),
         )
         .child(
             row()
                 .key("trigger-btn")
                 .role("button")
-                .label("Trigger effect")
+                .label(strs.trigger_a11y)
                 .focusable(true)
                 .w_full()
                 .h(44.0)
@@ -720,18 +812,19 @@ fn controls_card(s: &State) -> El {
                     s.controls.trigger.store(true, Ordering::Relaxed);
                 })
                 .child(canvas(seal_shape(INK)).size(17.0, 17.0))
-                .child(text("Trigger effect").font(body(14.0, 750.0)).color(INK))
+                .child(text(strs.trigger_btn).font(body(14.0, 750.0)).color(INK))
                 .child(el().grow(1.0))
                 .child(keycap("SPACE")),
         )
 }
 
 fn footer_row(s: &State) -> El {
+    let strs = i18n::strings(s.settings.language);
     let scene_tag = match s.scene {
-        Some(SceneKind::Live) => "scene: live",
-        Some(SceneKind::Seal) => "scene: seal",
-        Some(SceneKind::Kawarimi) => "scene: kawarimi",
-        Some(SceneKind::Setup) => "scene: setup",
+        Some(SceneKind::Live) => strs.scene_live,
+        Some(SceneKind::Seal) => strs.scene_seal,
+        Some(SceneKind::Kawarimi) => strs.scene_kawarimi,
+        Some(SceneKind::Setup) => strs.scene_setup,
         None => "v0.1.0",
     };
     row()
@@ -742,4 +835,224 @@ fn footer_row(s: &State) -> El {
         .child(text("MEDIAPIPE · MODNET · ORT").font(mono(8.5, 650.0, 1.0)).color(FAINT))
         .child(el().grow(1.0))
         .child(text(scene_tag).font(mono(8.5, 600.0, 1.0)).color(FAINT))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings modal
+// ---------------------------------------------------------------------------------------------
+
+fn hrule() -> El {
+    el().w_full().h(1.0).fill(BORDER)
+}
+
+fn kind_card(s: &State, kind: SubstitutionKind) -> El {
+    let selected = s.settings.substitution_kind == kind;
+    let label = i18n::kind_label(s.settings.language, kind);
+    let preview = el()
+        .key(format!("kind-preview-{}", kind.index()))
+        .size(78.0, 62.0)
+        .radius(10.0)
+        .fill(PANEL)
+        .border(1.0, if selected { AMBER.alpha(0.45) } else { BORDER })
+        .center()
+        .child(
+            el()
+                .key(format!("kind-pixels-{}", kind.index()))
+                .size(66.0, 56.0)
+                .pixels_fit(&s.kind_pixels[kind.index() as usize], SurfaceFit::Fit),
+        );
+    col()
+        .key(format!("kind-{}", kind.index()))
+        .role("radio")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .grow(1.0)
+        .padding(8.0)
+        .gap(6.0)
+        .radius(14.0)
+        .fill(if selected { AMBER.alpha(0.12) } else { PANEL_2 })
+        .border(if selected { 1.5 } else { 1.0 }, if selected { AMBER } else { BORDER })
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut State| select_kind(s, kind))
+        .child(row().w_full().center().child(preview))
+        .child(
+            row().w_full().center_y().gap(4.0)
+                .child(
+                    text(label)
+                        .font(body(12.0, if selected { 700.0 } else { 550.0 }))
+                        .color(if selected { TEXT } else { MUTED }),
+                )
+                .child(el().grow(1.0))
+                .child(el().size(6.0, 6.0).radius(3.0).fill(if selected { AMBER } else { rgba(255, 255, 255, 0.12) })),
+        )
+}
+
+fn language_button(key: &str, label: &str, language: Language, selected: bool) -> El {
+    el()
+        .key(key)
+        .role("radio")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .grow(1.0)
+        .h(30.0)
+        .center()
+        .radius(8.0)
+        .fill(if selected { AMBER } else { PANEL_2 })
+        .border(1.0, if selected { rgba(255, 220, 150, 0.5) } else { BORDER })
+        .motion(motion::SNAPPY)
+        .child(text(label).font(body(12.0, if selected { 700.0 } else { 550.0 })).color(if selected { INK } else { MUTED }))
+        .on_press(move |s: &mut State| select_language(s, language))
+}
+
+fn toggle_row(
+    key: &str,
+    title: &'static str,
+    subtitle: &'static str,
+    on: bool,
+    a11y: &'static str,
+    toggle: fn(&mut State),
+) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .child(
+            col().gap(1.0).grow(1.0)
+                .child(text(title).font(body(13.0, 600.0)).color(TEXT))
+                .child(text(subtitle).font(body(11.0, 450.0)).color(MUTED)),
+        )
+        .child(toggle_switch(key, on, a11y, toggle))
+}
+
+fn settings_modal(s: &State) -> El {
+    let kind = s.settings.substitution_kind;
+    let language = s.settings.language;
+    let sens = s.settings.sensitivity;
+    let strs = i18n::strings(language);
+
+    let mut kind_row = row().w_full().gap(10.0);
+    for k in SubstitutionKind::ALL {
+        kind_row = kind_row.child(kind_card(s, k));
+    }
+    let mut language_row = row().w(216.0).gap(4.0);
+    for lang in Language::ALL {
+        let key = match lang {
+            Language::Es => "lang-es",
+            Language::En => "lang-en",
+        };
+        language_row = language_row.child(language_button(key, lang.label(), lang, language == lang));
+    }
+
+    let modal = col()
+        .key("settings-modal")
+        .w(780.0)
+        .padding(24.0)
+        .gap(14.0)
+        .radius(24.0)
+        .fill(PANEL)
+        .border(1.0, BORDER)
+        .shadow(0.0, 24.0, rgba(0, 0, 0, 1.0))
+        .child(
+            row().w_full().center_y().gap(12.0)
+                .child(
+                    col().gap(2.0).grow(1.0)
+                        .child(overline(strs.prefs_overline, AMBER))
+                        .child(text(strs.settings_title).font(display(26.0, 800.0, 0.0)).color(TEXT)),
+                )
+                .child(
+                    row()
+                        .key("settings-close-btn")
+                        .role("button")
+                        .label(strs.close_settings_a11y)
+                        .focusable(true)
+                        .h(36.0)
+                        .center_y()
+                        .gap(8.0)
+                        .px(12.0)
+                        .radius(10.0)
+                        .fill(PANEL_2)
+                        .border(1.0, BORDER)
+                        .motion(motion::SNAPPY)
+                        .on_press(|s: &mut State| {
+                            s.settings_open = false;
+                        })
+                        .child(text(strs.close_btn).font(body(13.0, 650.0)).color(TEXT))
+                        .child(keycap("ESC")),
+                ),
+        )
+        .child(hrule())
+        .child(
+            col().w_full().gap(10.0)
+                .child(
+                    row().w_full().center_y().gap(10.0)
+                        .child(overline(strs.substitution_object_overline, FAINT))
+                        .child(el().grow(1.0))
+                        .child(text(i18n::kind_description(language, kind)).font(body(11.5, 450.0)).color(MUTED)),
+                )
+                .child(kind_row),
+        )
+        .child(hrule())
+        .child(
+            row().w_full().center_y().gap(12.0)
+                .child(
+                    col().gap(1.0).grow(1.0)
+                        .child(text(strs.language_title).font(body(13.0, 600.0)).color(TEXT))
+                        .child(text(strs.language_sub).font(body(11.0, 450.0)).color(MUTED)),
+                )
+                .child(language_row),
+        )
+        .child(hrule())
+        .child(
+            col().w_full().gap(10.0)
+                .child(overline(strs.camera_gesture_overline, FAINT))
+                .child(toggle_row(
+                    "settings-sw-skeleton",
+                    strs.skeleton_title,
+                    strs.skeleton_sub,
+                    s.settings.show_skeleton,
+                    strs.skeleton_toggle_a11y,
+                    toggle_skeleton,
+                ))
+                .child(toggle_row(
+                    "settings-sw-mirror",
+                    strs.mirror_title,
+                    strs.mirror_sub,
+                    s.settings.mirror,
+                    strs.mirror_toggle_a11y,
+                    toggle_mirror,
+                ))
+                .child(
+                    row().w_full().center_y().gap(10.0)
+                        .child(
+                            col().gap(1.0).grow(1.0)
+                                .child(text(strs.sensitivity_title).font(body(13.0, 600.0)).color(TEXT))
+                                .child(text(strs.sensitivity_sub).font(body(11.0, 450.0)).color(MUTED)),
+                        )
+                        .child(
+                            row().w(186.0).gap(4.0)
+                                .child(seg_button("settings-sens-easy", i18n::sensitivity_label(language, Sensitivity::Easy), sens == Sensitivity::Easy, Sensitivity::Easy))
+                                .child(seg_button("settings-sens-normal", i18n::sensitivity_label(language, Sensitivity::Normal), sens == Sensitivity::Normal, Sensitivity::Normal))
+                                .child(seg_button("settings-sens-strict", i18n::sensitivity_label(language, Sensitivity::Strict), sens == Sensitivity::Strict, Sensitivity::Strict)),
+                        ),
+                ),
+        )
+        .child(hrule())
+        .child(
+            row().w_full().center_y().gap(6.0)
+                .child(text(strs.autosave_note).font(body(11.0, 450.0)).color(FAINT))
+                .child(el().grow(1.0))
+                .child(text(i18n::saved_to(language, Settings::path().display())).font(mono(9.0, 500.0, 0.2)).color(FAINT)),
+        );
+
+    el()
+        .key("settings-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(rgba(5, 7, 11, 0.72))
+        .backdrop_blur(12.0)
+        .child(modal)
 }

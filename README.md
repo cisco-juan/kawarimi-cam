@@ -1,21 +1,22 @@
 # Kawarimi Cam
 
-Camera effects app built with [Rune](https://github.com/anomalyco/rune), the native Rust UI
-framework from the creators of OpenCode.
+Aplicación de efectos de cámara creada con [Rune](https://github.com/anomalyco/rune), el framework
+nativo de interfaz en Rust de los creadores de OpenCode.
 
-v0.1 ships **one effect: the Substitution Jutsu (変わり身の術)**.
+La versión 0.1 incluye **un efecto: el Jutsu de Sustitución (変わり身の術)**.
 
-> Make a seal with your hand — index and middle fingers extended and pressed together, ring and
-> pinky curled — and hold it for ~0.35 s. A poof of smoke, a flash and a shockwave later, you are
-> gone: a wooden log stands in your place and the camera shows only the room behind you.
+> Forma un sello con la mano —dedos índice y medio extendidos y juntos, anular y meñique
+> flexionados— y mantenlo unos 0.35 s. Tras una nube de humo, un destello y una onda expansiva,
+> desapareces: un tronco de madera ocupa tu lugar y la cámara solo muestra la habitación detrás
+> de ti.
 
-Everything runs on-device: camera capture, MediaPipe hand landmarks, MODNet person matting, the
-seal recognizer, the background plate and the compositor are native Rust + ONNX Runtime. No cloud,
-no browser, no Electron.
+Todo se ejecuta en el dispositivo: la captura de cámara, los puntos de referencia de manos de
+MediaPipe, el recorte de personas con MODNet, el reconocedor de sellos, la placa de fondo y el
+compositor están hechos en Rust nativo + ONNX Runtime. Sin nube, sin navegador, sin Electron.
 
-![Kawarimi scene](screenshots/kawarimi.png)
+![Escena Kawarimi](screenshots/kawarimi.png)
 
-## Run
+## Ejecución
 
 ```bash
 cd kawarimi-cam
@@ -23,65 +24,76 @@ cargo run -p kawarimi-cam             # live webcam (first camera, 640x480 @ 30 
 cargo run -p kawarimi-cam -- --demo   # animated demo feed, no webcam needed
 ```
 
-On this machine Rune is already compiled in `~/pc-agent/desktop/target`, so the fastest way to
-build is `./scripts/run.sh` (it reuses that target directory when present). A standalone first
-build from `crates.io` + the local Rune checkout takes a few minutes.
+En esta máquina Rune ya está compilado en `~/pc-agent/desktop/target`, así que la forma más rápida
+de compilar es `./scripts/run.sh` (reutiliza ese directorio de destino cuando existe). Una primera
+compilación independiente desde `crates.io` más el checkout local de Rune tarda unos minutos.
 
-The app links against the local Rune checkout at `~/pc-agent/rune-upstream` (path dependency)
-and its vendored forks (`../../pc-agent/rune-upstream/vendor/*` in the workspace `Cargo.toml`).
-To pin upstream instead, replace those paths with
-`rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }` and copy the
-`[patch.crates-io]` table from that revision.
+La aplicación enlaza con el checkout local de Rune en `~/pc-agent/rune-upstream` (dependencia por
+ruta) y con sus forks incluidos en el repositorio (`../../pc-agent/rune-upstream/vendor/*` en el
+`Cargo.toml` del espacio de trabajo). Para fijar la versión upstream, reemplaza esas rutas por
+`rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }` y copia la tabla
+`[patch.crates-io]` de esa revisión.
 
-### Keys
+### Teclas
 
-| Key | Action |
+| Tecla | Acción |
 | --- | --- |
-| `Space` | Trigger the substitution effect now |
-| `R` | Recapture the background plate (3 s countdown: step out of frame) |
-| `H` | Toggle the hand skeleton overlay |
-| `M` | Toggle camera mirroring |
+| `Space` | Activar el efecto de sustitución ahora |
+| `R` | Recapturar la placa de fondo (cuenta atrás de 3 s: sal del encuadre) |
+| `H` | Mostrar u ocultar la superposición del esqueleto de la mano |
+| `M` | Activar o desactivar el espejo de la cámara |
+| `,` | Abrir o cerrar el menú de ajustes |
+| `Esc` | Cerrar el menú de ajustes |
 
-The sidebar exposes the same controls plus a seal sensitivity segmented control
-(Easy / Normal / Strict).
+La barra lateral ofrece los mismos controles y además un selector de sensibilidad del sello
+(Fácil / Normal / Estricta). El botón Ajustes abre un menú de preferencias para el objeto de
+sustitución (Tronco / Barril / Caja / Roca / Muñeco de entrenamiento), el idioma de la interfaz
+(Español / English), el espejo, el esqueleto de la mano y la sensibilidad del sello; los cambios se
+guardan automáticamente en `$XDG_CONFIG_HOME/kawarimi-cam/settings.json` (o
+`~/.config/kawarimi-cam/settings.json`).
 
-## How the effect works
+## Cómo funciona el efecto
 
-1. **Hand landmarks** — `models/palm_detection_full_Nx3x192x192.onnx` finds palms (SSD decode +
-   MediaPipe weighted NMS), `models/hand_landmark_full_Nx3x224x224.onnx` regresses 21 keypoints
-   per hand. The Rust port matches the reference Python pipeline 1:1 (same scores on the
-   MediaPipe test photos).
-2. **Seal recognizer** (`crates/kawarimi-core/src/gesture.rs`) — per hand it scores:
-   index + middle extended, ring + pinky curled, and the two extended fingers *joined*
-   (small tip/DIP gaps, parallel direction). A latch tracks how long the seal is held, fires
-   once at 0.35 s, and only re-arms after the hand is released. A spread victory sign or an
-   open hand scores ~0.
-3. **Background plate** (`background.rs`) — the effect needs the room without you. The model
-   locks an empty-scene frame automatically, and when the app starts with you already in frame
-   it kicks off the 3 s `Recapture background` countdown once: step out and the first empty
-   frame locks as the clean plate. Until then it collects background pixels outside your
-   silhouette. If no clean pixel was ever seen (countdown expired with you still in frame), the
-   hole is reconstructed by a push-pull multi-scale fill blended with a robust smooth wall
-   surface anchored to the real boundary colours (Poisson correction) plus matched sensor grain —
-   no dark silhouette blob and no directional streaks.
-4. **Person matte** (`models/modnet.onnx`, `matte.rs`) — MODNet portrait matting runs on its own
-   latest-wins thread (`MatteService`) at 384 px short side (~8 Hz), so the 30 fps compositor
-   never waits for it. The matte is cleaned of isolated specks, holes closed and grown a few
-   pixels with a soft feather (`Mask::cover_matte`) so hair and shoulders vanish cleanly.
-5. **Kawarimi compositor** (`effect.rs`, `sprites.rs`) — while the effect runs (2.45 s) the
-   person is replaced by the background plate, a cel-shaded anime-style log (ink outline, flat
-   light/shadow bands, growth rings, carved leaf-swirl emblem, bright leaves) pops in with a
-   springy overshoot, and cel-shaded poof clouds, impact rays, leaves, sparkles, shockwave
-   rings, a white flash and a short camera shake sell the substitution. At the end the log
-   vanishes in a second poof and the live person fades back in. No bitmap assets are bundled:
-   the log sprite and all effects are drawn from signed-distance shapes at startup.
-6. **Rune UI** (`crates/kawarimi-app/src/ui.rs`) — `NativeSurface` shows composited BGRA frames
-   pushed by the worker thread; the sidebar shows the active effect, the clean background
-   plate (thumbnail + coverage), and controls.
+1. **Puntos de referencia de manos** — `models/palm_detection_full_Nx3x192x192.onnx` detecta las
+   palmas (decodificación SSD + NMS ponderado de MediaPipe) y
+   `models/hand_landmark_full_Nx3x224x224.onnx` estima 21 puntos clave por mano. El port en Rust
+   coincide 1:1 con el flujo de referencia en Python (mismos puntajes en las fotos de prueba de
+   MediaPipe).
+2. **Reconocedor de sellos** (`crates/kawarimi-core/src/gesture.rs`) — por cada mano evalúa:
+   índice y medio extendidos, anular y meñique flexionados y los dos dedos extendidos *juntos*
+   (brechas pequeñas entre puntas/DIP y dirección paralela). Un pestillo controla cuánto tiempo se
+   mantiene el sello, se dispara una vez a los 0.35 s y solo se rearma cuando la mano se suelta.
+   Una señal de victoria con los dedos separados o una mano abierta puntúan cerca de 0.
+3. **Placa de fondo** (`background.rs`) — el efecto necesita la habitación sin ti. El modelo fija
+   automáticamente un fotograma de escena vacía y, si la aplicación se inicia con tu figura ya en
+   el encuadre, lanza una vez la cuenta atrás de 3 s de `Recapturar fondo`: sal del encuadre y el
+   primer fotograma vacío se fija como placa limpia. Hasta entonces recopila píxeles de fondo
+   fuera de tu silueta. Si nunca se vio un píxel limpio (la cuenta atrás termina contigo todavía
+   en el encuadre), la zona faltante se reconstruye con un relleno multiescala push-pull mezclado
+   con una superficie de pared suave y robusta anclada a los colores reales del borde (corrección
+   de Poisson) más grano de sensor emparejado: sin manchas oscuras de silueta ni franjas
+   direccionales.
+4. **Máscara de persona** (`models/modnet.onnx`, `matte.rs`) — el recorte de retrato con MODNet se
+   ejecuta en su propio hilo con política de última llegada (`MatteService`) a 384 px de lado corto
+   (~8 Hz), de modo que el compositor a 30 fps nunca espera por la máscara. La máscara se limpia de
+   motas aisladas, se cierran los huecos y se expande unos píxeles con un borde suave difuminado
+   (`Mask::cover_matte`) para que el cabello y los hombros desaparezcan sin artefactos.
+5. **Compositor Kawarimi** (`effect.rs`, `sprites.rs`) — mientras el efecto está activo (2.45 s),
+   la persona se reemplaza por la placa de fondo, un tronco con sombreado cel de estilo anime
+   (contorno de tinta, bandas planas de luz y sombra, anillos de crecimiento, emblema de hoja
+   tallado, hojas brillantes) aparece con un rebote elástico y nubes de humo con sombreado cel,
+   rayos de impacto, hojas, destellos, anillos de onda expansiva, un destello blanco y una breve
+   sacudida de cámara refuerzan la sustitución. Al final, el tronco desaparece en una segunda nube
+   de humo y la persona vuelve a aparecer con un fundido. No se incluye ningún recurso de mapa de
+   bits: el sprite del tronco y todos los efectos se dibujan al inicio a partir de formas de
+   distancia con signo.
+6. **Interfaz de Rune** (`crates/kawarimi-app/src/ui.rs`) — `NativeSurface` muestra los
+   fotogramas BGRA compuestos que empuja el hilo de trabajo; la barra lateral muestra el efecto
+   activo, la placa de fondo limpia (miniatura + cobertura) y los controles.
 
-## Headless scenes (Rune tooling)
+## Escenas sin interfaz (herramientas de Rune)
 
-Debug builds include Rune's headless CLI:
+Las compilaciones de depuración incluyen la CLI sin interfaz de Rune:
 
 ```bash
 cargo run -p kawarimi-cam -- --list-scenes
@@ -91,17 +103,17 @@ cargo run -p kawarimi-cam -- --scene seal --snap /tmp/seal.png --scale 2
 cargo run -p kawarimi-cam -- --scene kawarimi --snap /tmp/kawarimi.png --scale 2
 ```
 
-| Scene | Shows |
+| Escena | Qué muestra |
 | --- | --- |
-| `live` | open hand, cyan skeleton, clean plate locked, armed effect |
-| `seal` | joined two-finger seal, amber skeleton, 68% hold ring and meter |
-| `kawarimi` | effect at t = 0.58 s: person replaced by the room, cel log + poof clouds + leaves |
-| `setup` | recapture countdown overlay ("step out of frame") before a plate is locked |
+| `live` | mano abierta, esqueleto cian, placa limpia fijada, efecto listo |
+| `seal` | sello de dos dedos juntos, esqueleto ámbar, anillo y medidor al 68% de mantenimiento |
+| `kawarimi` | efecto en t = 0.58 s: persona reemplazada por la habitación, tronco cel + nubes de humo + hojas |
+| `setup` | superposición de cuenta atrás de recaptura ("sal del encuadre") antes de fijar una placa |
 
-The frames come from a deterministic procedural demo scene (`crates/kawarimi-core/src/demo.rs`)
-composed through the real gesture scorer and compositor.
+Los fotogramas provienen de una escena de demostración procedural determinista
+(`crates/kawarimi-core/src/demo.rs`) compuesta con el puntuador de gestos y el compositor reales.
 
-## CLI tools
+## Herramientas de línea de comandos
 
 ```bash
 # Hand landmarks + seal features on photos (JSON per image)
@@ -114,42 +126,47 @@ cargo run -p kawarimi-cam -- --probe-image fixtures/woman_hands.jpg --out /tmp/p
 cargo run -p kawarimi-cam -- --capture /tmp/kawarimi-capture --seconds 6
 ```
 
-`--capture` is the quickest way to check the real webcam pipeline without a display: it prints
-per-600 ms stats (fps, hands, seal score, effect time, plate state, matte coverage, inference
-times) and writes `01_live.png`, `02_flash.png`, `03_kawarimi.png`, `04_hold.png`,
-`05_fade.png` and `06_after.png` plus a JSON summary line.
+`--capture` es la forma más rápida de comprobar el flujo real de la cámara web sin pantalla:
+imprime estadísticas cada 600 ms (fps, manos, puntuación del sello, tiempo del efecto, estado de la
+placa, cobertura de la máscara, tiempos de inferencia) y escribe `01_live.png`, `02_flash.png`,
+`03_kawarimi.png`, `04_hold.png`, `05_fade.png` y `06_after.png` además de una línea con el
+resumen JSON.
 
-Tuning knob (environment variable): `KAWARIMI_SEG_SIDE` (MODNet short side, default 384).
-On the development machine the threaded pipeline runs at a steady ~30-35 fps (hands ~7-12 ms
-per frame on the main loop; MODNet ~110-130 ms per pass on its own thread, ~8 fresh mattes
-per second).
+Ajuste de parámetros (variable de entorno): `KAWARIMI_SEG_SIDE` (lado corto de MODNet,
+predeterminado 384). En la máquina de desarrollo el flujo con hilos funciona a unos 30-35 fps
+estables (manos ~7-12 ms por fotograma en el bucle principal; MODNet ~110-130 ms por pasada en su
+propio hilo, ~8 máscaras nuevas por segundo).
 
-## Tests
+## Pruebas
 
 ```bash
 cargo test -p kawarimi-core        # unit + real-model integration tests (~1 s, no Rune build)
 cargo check -p kawarimi-cam        # compile the Rune app (reuses the shared target via scripts/run.sh)
 ```
 
-Covered:
+Cobertura:
 
-- `gesture`: synthetic seal / victory / open / pointing hands, aspect + scale invariance,
-  hold → single trigger, brief flicker tolerance, release re-arm.
-- `background`: auto-lock on empty frames, busy scenes never lock, partial plate on countdown
-  expiry, history reuse across frames, inpainted gradient + grain, frozen locked plate.
-- `frame`: `cover_matte` removes isolated specks, closes holes and grows the silhouette.
-- `effect`: timeline (cover / log alpha / scale), mask-anchored log placement, compositor
-  removes the person and reveals the plate, restores the live frame afterwards, log-only
-  fallback without a plate, flash/shake decay.
-- `sprites`: procedural cel-shaded log sprite sanity (opaque warm body, dark ink outline,
-  bright highlight band, transparent corners, light cut face).
-- `demo`: demo seal hand scores as a seal, open demo hand does not, room frame/matte sanity.
-- `tests/models.rs`: real ONNX inference on the MediaPipe fixture photos (1/1/1/2 hands,
-  victory sign rejected vs demo seal accepted, MODNet matte coverage and determinism).
-- `--analyze` printout on `fixtures/victory.jpg` (seal score 0.00), `fixtures/woman_hands.jpg`
-  (2 hands, both 0.00) and the synthetic seal (1.00).
+- `gesture`: manos sintéticas con sello, victoria, mano abierta y señalado; invariancia a
+  relación de aspecto y escala, mantener → disparo único, tolerancia a parpadeos breves y rearme
+  al soltar.
+- `background`: autofijado en fotogramas vacíos, escenas con personas nunca se fijan, placa
+  parcial al expirar la cuenta atrás, reutilización del historial entre fotogramas, degradado y
+  grano reconstruidos, placa fijada congelada.
+- `frame`: `cover_matte` elimina motas aisladas, cierra huecos y expande la silueta.
+- `effect`: línea de tiempo (cobertura / alfa del tronco / escala), colocación del tronco anclada
+  a la máscara, el compositor elimina a la persona y revela la placa, restaura el fotograma en
+  vivo después, alternativa solo de tronco sin placa, decaimiento del destello y la sacudida.
+- `sprites`: comprobación del sprite procedural del tronco con sombreado cel (cuerpo cálido
+  opaco, contorno de tinta oscuro, banda de brillo, esquinas transparentes, cara de corte clara).
+- `demo`: la mano de sello de la demo puntúa como sello, la mano abierta no, cordura del
+  fotograma de habitación y la máscara.
+- `tests/models.rs`: inferencia ONNX real sobre las fotos de prueba de MediaPipe (1/1/1/2 manos,
+  señal de victoria rechazada frente a sello de demo aceptado, cobertura y determinismo de la
+  máscara MODNet).
+- Salida de `--analyze` sobre `fixtures/victory.jpg` (puntuación de sello 0.00),
+  `fixtures/woman_hands.jpg` (2 manos, ambas 0.00) y el sello sintético (1.00).
 
-## Project layout
+## Estructura del proyecto
 
 ```
 kawarimi-cam/
@@ -182,14 +199,17 @@ kawarimi-cam/
         └── src/ui.rs              Rune view (stage, HUD, sidebar)
 ```
 
-## Notes & limitations
+## Notas y limitaciones
 
-- The clean plate is only as good as the frame it captured: if you are in frame when the
-  countdown expires, the missing part is blur-filled instead of cleanly reconstructed.
-- Hand landmarks need a reasonably lit, unoccluded hand; the sensitivity control trades
-  false positives for strictness.
-- v0.1 deliberately ships a single effect (substitution). The pipeline is split into
-  `gesture` → `effect` modules so more seals/effects can be added without touching the camera
-  or UI plumbing.
-- Linux build needs `libxkbcommon0` and `libwayland-client0` at runtime (Rune requirement).
-- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for model, fixture and library licenses.
+- La placa limpia es tan buena como el fotograma capturado: si estás en el encuadre cuando expira
+  la cuenta atrás, la parte faltante se rellena con desenfoque en lugar de reconstruirse con
+  limpieza.
+- Los puntos de referencia de manos necesitan una mano razonablemente iluminada y sin oclusiones;
+  el control de sensibilidad intercambia falsos positivos por estrictez.
+- La versión 0.1 incluye deliberadamente un solo efecto (sustitución). El flujo está dividido en
+  los módulos `gesture` → `effect` para poder añadir más sellos o efectos sin tocar la cámara ni
+  la infraestructura de la interfaz.
+- La compilación para Linux necesita `libxkbcommon0` y `libwayland-client0` en tiempo de ejecución
+  (requisito de Rune).
+- Consulta [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) para las licencias de modelos, fotos
+  de prueba y bibliotecas.

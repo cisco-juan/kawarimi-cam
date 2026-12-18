@@ -1708,6 +1708,7 @@ dependencies = [
  "image",
  "kawarimi-core",
  "rune",
+ "serde",
  "serde_json",
 ]
 

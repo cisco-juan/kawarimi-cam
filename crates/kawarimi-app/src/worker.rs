@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use kawarimi_core::camera::CameraFeed;
 use kawarimi_core::demo_runtime::DemoRuntime;
 use kawarimi_core::engine::{JutsuEngine, ProcessOptions, Sensitivity};
+use kawarimi_core::sprites::SubstitutionKind;
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::{AppHandle, NativeSurface, Pixels, Waker};
 
@@ -152,6 +153,7 @@ fn run_camera(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Co
                 mirror: controls.mirror.load(Ordering::Relaxed),
                 show_skeleton: controls.show_skeleton.load(Ordering::Relaxed),
                 sensitivity: Sensitivity::from_u8(controls.sensitivity.load(Ordering::Relaxed)),
+                substitution_kind: SubstitutionKind::from_u8(controls.substitution_kind.load(Ordering::Relaxed)),
                 max_hands: 2,
             };
             if controls.trigger.swap(false, Ordering::Relaxed) {
@@ -236,6 +238,7 @@ fn run_demo(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Cont
             runtime.trigger_now();
         }
         runtime.show_skeleton(controls.show_skeleton.load(Ordering::Relaxed));
+        runtime.set_kind(SubstitutionKind::from_u8(controls.substitution_kind.load(Ordering::Relaxed)));
 
         let now = Instant::now();
         let dt = (now - last).as_secs_f32().clamp(0.001, 0.08);

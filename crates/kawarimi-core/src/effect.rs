@@ -10,7 +10,7 @@ use crate::draw::{ease_out_back, hash2, mix_rgb, Canvas};
 use crate::frame::{smoothstep, Mask, RgbFrame};
 use crate::gesture::{seal_features, SealUpdate};
 use crate::hand::{Hand, FINGERTIPS, HAND_CONNECTIONS};
-use crate::sprites::LogSprite;
+use crate::sprites::{SubstitutionKind, SubstitutionSprite};
 
 pub const FX_DURATION: f32 = 2.45;
 /// Time before the end when the log puffs out and the person fades back in.
@@ -24,9 +24,11 @@ pub struct KawarimiEffect {
     pub duration: f32,
     /// Normalized (x/W, y/H) base center of the log.
     pub anchor: [f32; 2],
-    /// Log sprite height as a fraction of frame height.
+    /// Sprite height as a fraction of frame height.
     pub log_height: f32,
     pub seed: u32,
+    /// Which substitution object pops in (defaults to the classic log).
+    pub kind: SubstitutionKind,
 }
 
 impl Default for KawarimiEffect {
@@ -37,7 +39,26 @@ impl Default for KawarimiEffect {
 
 impl KawarimiEffect {
     pub fn new() -> Self {
-        Self { active: false, t: 0.0, duration: FX_DURATION, anchor: [0.5, 0.9], log_height: 0.55, seed: 1 }
+        Self {
+            active: false,
+            t: 0.0,
+            duration: FX_DURATION,
+            anchor: [0.5, 0.9],
+            log_height: 0.55,
+            seed: 1,
+            kind: SubstitutionKind::Log,
+        }
+    }
+
+    /// Select the substitution object used by the next trigger (persists across triggers).
+    pub fn set_kind(&mut self, kind: SubstitutionKind) {
+        self.kind = kind;
+    }
+
+    /// Builder-style kind selection.
+    pub fn with_kind(mut self, kind: SubstitutionKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     pub fn trigger(&mut self, anchor: [f32; 2], log_height: f32, seed: u32) {
@@ -223,7 +244,8 @@ fn make_burst(seed: u32, t0: f32, pairs: usize, life_scale: f32, size_scale: f32
 pub struct Compositor {
     layer: Canvas,
     scratch: Vec<u8>,
-    pub log: LogSprite,
+    /// Current substitution sprite, rebuilt lazily when `KawarimiEffect::kind` changes.
+    pub sprite: SubstitutionSprite,
     pub show_skeleton: bool,
 }
 
@@ -241,7 +263,19 @@ pub struct ComposeInput<'a> {
 
 impl Compositor {
     pub fn new() -> Self {
-        Self { layer: Canvas::new(1, 1), scratch: Vec::new(), log: LogSprite::build(), show_skeleton: true }
+        Self {
+            layer: Canvas::new(1, 1),
+            scratch: Vec::new(),
+            sprite: SubstitutionSprite::build_kind(SubstitutionKind::Log),
+            show_skeleton: true,
+        }
+    }
+
+    /// Select (and pre-build) the substitution sprite to draw.
+    pub fn set_kind(&mut self, kind: SubstitutionKind) {
+        if self.sprite.kind != kind {
+            self.sprite = SubstitutionSprite::build_kind(kind);
+        }
     }
 
     pub fn compose(&mut self, input: &ComposeInput, out: &mut RgbFrame) {
@@ -270,6 +304,7 @@ impl Compositor {
         let h = input.frame.height;
         let fx = input.fx;
         let scale = h as f32 / 480.0;
+        self.set_kind(fx.kind);
 
         // 1. Replace the person with the background plate using a hole-filled, softly grown
         //    matte (hair and shoulder edges blend out instead of leaving a halo).
@@ -353,10 +388,10 @@ impl Compositor {
             layer.ellipse(ax, ay + 1.0, sh_rx * 0.72, sh_ry * 0.72, 0.0, [0.0, 0.0, 0.0], 0.24 * la);
         }
 
-        // Log sprite.
+        // Substitution sprite.
         if la > 0.01 {
-            let sprite_scale = (log_px / self.log.height as f32) * fx.log_scale();
-            layer.blit_transformed(&self.log.canvas, [ax, ay], self.log.anchor, sprite_scale, fx.log_rotation(), la);
+            let sprite_scale = (log_px / self.sprite.height as f32) * fx.log_scale();
+            layer.blit_transformed(&self.sprite.canvas, [ax, ay], self.sprite.anchor, sprite_scale, fx.log_rotation(), la);
         }
 
         // Front clouds (over the log base) + leaves.
@@ -653,6 +688,36 @@ mod tests {
         assert!(!fx.update(0.1));
         assert!(!fx.active);
         assert_eq!(fx.cover(), 0.0);
+    }
+
+    #[test]
+    fn effect_kind_defaults_to_log_and_compositor_renders_the_selected_kind() {
+        let fx = KawarimiEffect::new();
+        assert_eq!(fx.kind, SubstitutionKind::Log);
+        assert_eq!(KawarimiEffect::new().with_kind(SubstitutionKind::Rock).kind, SubstitutionKind::Rock);
+
+        let (live, plate, mask) = scene(160, 120);
+        let mut log_fx = KawarimiEffect::new();
+        log_fx.trigger([0.5, 0.9], 0.62, 13);
+        log_fx.t = 0.6;
+        let mut barrel_fx = log_fx.clone();
+        barrel_fx.set_kind(SubstitutionKind::Barrel);
+        barrel_fx.trigger([0.5, 0.9], 0.62, 13);
+        barrel_fx.t = 0.6;
+        assert_eq!(barrel_fx.kind, SubstitutionKind::Barrel, "trigger keeps the selected kind");
+
+        let mut comp = Compositor::new();
+        assert_eq!(comp.sprite.kind, SubstitutionKind::Log);
+        let mut out_log = RgbFrame::new(160, 120);
+        let mut out_barrel = RgbFrame::new(160, 120);
+        let in_log = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: Some(&plate), fx: &log_fx };
+        comp.compose(&in_log, &mut out_log);
+        assert_eq!(comp.sprite.kind, SubstitutionKind::Log);
+        let in_barrel = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: Some(&plate), fx: &barrel_fx };
+        comp.compose(&in_barrel, &mut out_barrel);
+        assert_eq!(comp.sprite.kind, SubstitutionKind::Barrel, "compositor follows fx.kind");
+        let diff = out_log.data.iter().zip(out_barrel.data.iter()).filter(|(a, b)| a != b).count();
+        assert!(diff > 200, "log and barrel renders should differ around the sprite: {diff} differing bytes");
     }
 
     #[test]

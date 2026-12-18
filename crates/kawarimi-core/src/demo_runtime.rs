@@ -7,6 +7,7 @@ use crate::effect::{Compositor, ComposeInput, KawarimiEffect};
 use crate::frame::RgbFrame;
 use crate::gesture::{SealTracker, SealUpdate};
 use crate::hand::Hand;
+use crate::sprites::SubstitutionKind;
 
 pub struct DemoOutput {
     pub frame: RgbFrame,
@@ -46,6 +47,10 @@ impl DemoRuntime {
 
     pub fn show_skeleton(&mut self, on: bool) {
         self.compositor.show_skeleton = on;
+    }
+
+    pub fn set_kind(&mut self, kind: SubstitutionKind) {
+        self.fx.set_kind(kind);
     }
 
     pub fn trigger_now(&mut self) {
