@@ -585,11 +585,17 @@ fn plate_card(s: &State) -> El {
     } else if hud.plate_locked && hud.plate_clean {
         ("Clean plate ready".to_string(), "The room without you. Revealed behind the log when the jutsu fires.".to_string())
     } else if hud.plate_locked {
-        ("Partial plate locked".to_string(), format!("{:.0}% of the room observed; the rest uses a soft blur fill.", hud.plate_coverage * 100.0))
+        (
+            "Partial plate locked".to_string(),
+            format!(
+                "{:.0}% of the room observed; the rest was reconstructed from the wall colours. Press R and step out for a pixel-perfect plate.",
+                hud.plate_coverage * 100.0
+            ),
+        )
     } else if hud.demo {
         ("Demo plate ready".to_string(), "The animated demo feed uses the illustrated room as its clean plate.".to_string())
     } else {
-        ("Waiting for a clean frame".to_string(), format!("{:.0}% collected. Step out of view or recapture before casting.", hud.plate_coverage * 100.0))
+        ("Waiting for a clean frame".to_string(), format!("{:.0}% collected. Press R and step out of frame so the room is captured without you.", hud.plate_coverage * 100.0))
     };
     let cov = hud.plate_coverage.clamp(0.0, 1.0);
     let cov_w = 150.0f32;
@@ -733,7 +739,7 @@ fn footer_row(s: &State) -> El {
         .w_full()
         .px(4.0)
         .center_y()
-        .child(text("MEDIAPIPE HANDS · MODNET · ONNX RUNTIME").font(mono(8.5, 600.0, 1.1)).color(FAINT))
+        .child(text("MEDIAPIPE · MODNET · ORT").font(mono(8.5, 650.0, 1.0)).color(FAINT))
         .child(el().grow(1.0))
         .child(text(scene_tag).font(mono(8.5, 600.0, 1.0)).color(FAINT))
 }

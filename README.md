@@ -57,18 +57,24 @@ The sidebar exposes the same controls plus a seal sensitivity segmented control
    once at 0.35 s, and only re-arms after the hand is released. A spread victory sign or an
    open hand scores ~0.
 3. **Background plate** (`background.rs`) — the effect needs the room without you. The model
-   locks the first clean (empty) frame automatically, or fills the plate from background pixels
-   as you move around the frame. `Recapture background` gives a 3 s countdown: the first empty
-   frame locks clean; if the countdown expires first, unseen pixels are completed with a soft
-   blur fill so the effect still works.
-4. **Person matte** (`models/modnet.onnx`) — MODNet portrait matting runs throttled (every
-   ~110 ms) and is dilated/feathered so hair and edges vanish cleanly.
+   locks an empty-scene frame automatically, and when the app starts with you already in frame
+   it kicks off the 3 s `Recapture background` countdown once: step out and the first empty
+   frame locks as the clean plate. Until then it collects background pixels outside your
+   silhouette. If no clean pixel was ever seen (countdown expired with you still in frame), the
+   hole is reconstructed by a push-pull multi-scale fill blended with a robust smooth wall
+   surface anchored to the real boundary colours (Poisson correction) plus matched sensor grain —
+   no dark silhouette blob and no directional streaks.
+4. **Person matte** (`models/modnet.onnx`, `matte.rs`) — MODNet portrait matting runs on its own
+   latest-wins thread (`MatteService`) at 384 px short side (~8 Hz), so the 30 fps compositor
+   never waits for it. The matte is cleaned of isolated specks, holes closed and grown a few
+   pixels with a soft feather (`Mask::cover_matte`) so hair and shoulders vanish cleanly.
 5. **Kawarimi compositor** (`effect.rs`, `sprites.rs`) — while the effect runs (2.45 s) the
-   person is replaced by the background plate, the procedurally drawn log pops in with a
-   springy overshoot, and smoke puffs, leaves, sparkles, shockwave rings, a white flash and a
-   short camera shake sell the substitution. At the end the log vanishes in a second puff and
-   the live person fades back in. No bitmap assets are bundled: the log sprite and all effects
-   are drawn from signed-distance shapes at startup.
+   person is replaced by the background plate, a cel-shaded anime-style log (ink outline, flat
+   light/shadow bands, growth rings, carved leaf-swirl emblem, bright leaves) pops in with a
+   springy overshoot, and cel-shaded poof clouds, impact rays, leaves, sparkles, shockwave
+   rings, a white flash and a short camera shake sell the substitution. At the end the log
+   vanishes in a second poof and the live person fades back in. No bitmap assets are bundled:
+   the log sprite and all effects are drawn from signed-distance shapes at startup.
 6. **Rune UI** (`crates/kawarimi-app/src/ui.rs`) — `NativeSurface` shows composited BGRA frames
    pushed by the worker thread; the sidebar shows the active effect, the clean background
    plate (thumbnail + coverage), and controls.
@@ -89,7 +95,7 @@ cargo run -p kawarimi-cam -- --scene kawarimi --snap /tmp/kawarimi.png --scale 2
 | --- | --- |
 | `live` | open hand, cyan skeleton, clean plate locked, armed effect |
 | `seal` | joined two-finger seal, amber skeleton, 68% hold ring and meter |
-| `kawarimi` | effect at t = 0.58 s: person replaced by the room, log + smoke + leaves |
+| `kawarimi` | effect at t = 0.58 s: person replaced by the room, cel log + poof clouds + leaves |
 | `setup` | recapture countdown overlay ("step out of frame") before a plate is locked |
 
 The frames come from a deterministic procedural demo scene (`crates/kawarimi-core/src/demo.rs`)
@@ -113,10 +119,10 @@ per-600 ms stats (fps, hands, seal score, effect time, plate state, matte covera
 times) and writes `01_live.png`, `02_flash.png`, `03_kawarimi.png`, `04_hold.png`,
 `05_fade.png` and `06_after.png` plus a JSON summary line.
 
-Tuning knobs (environment variables): `KAWARIMI_SEG_SIDE` (MODNet short side, default 320) and
-`KAWARIMI_SEG_INTERVAL` (seconds between matte passes, default 0.22). On the development
-machine the default settings run the full pipeline at ~30-40 fps (hands ~7-12 ms per frame,
-MODNet ~60-95 ms every ~220 ms, plus a forced fresh matte on the trigger frame).
+Tuning knob (environment variable): `KAWARIMI_SEG_SIDE` (MODNet short side, default 384).
+On the development machine the threaded pipeline runs at a steady ~30-35 fps (hands ~7-12 ms
+per frame on the main loop; MODNet ~110-130 ms per pass on its own thread, ~8 fresh mattes
+per second).
 
 ## Tests
 
@@ -130,11 +136,13 @@ Covered:
 - `gesture`: synthetic seal / victory / open / pointing hands, aspect + scale invariance,
   hold → single trigger, brief flicker tolerance, release re-arm.
 - `background`: auto-lock on empty frames, busy scenes never lock, partial plate on countdown
-  expiry, blur fill, frozen locked plate.
+  expiry, history reuse across frames, inpainted gradient + grain, frozen locked plate.
+- `frame`: `cover_matte` removes isolated specks, closes holes and grows the silhouette.
 - `effect`: timeline (cover / log alpha / scale), mask-anchored log placement, compositor
   removes the person and reveals the plate, restores the live frame afterwards, log-only
   fallback without a plate, flash/shake decay.
-- `sprites`: procedural log sprite sanity (opaque warm body, transparent corners, light face).
+- `sprites`: procedural cel-shaded log sprite sanity (opaque warm body, dark ink outline,
+  bright highlight band, transparent corners, light cut face).
 - `demo`: demo seal hand scores as a seal, open demo hand does not, room frame/matte sanity.
 - `tests/models.rs`: real ONNX inference on the MediaPipe fixture photos (1/1/1/2 hands,
   victory sign rejected vs demo seal accepted, MODNet matte coverage and determinism).
@@ -156,8 +164,9 @@ kawarimi-cam/
     │   ├── src/draw.rs            premultiplied Canvas + SDF primitives, noise
     │   ├── src/hand.rs            landmarks, connections
     │   ├── src/models.rs          ORT hand pipeline (palm + landmark) & MODNet
+    │   ├── src/matte.rs           latest-wins MODNet matte thread
     │   ├── src/gesture.rs         two-finger seal score + latch tracker
-    │   ├── src/background.rs      clean plate capture state machine
+    │   ├── src/background.rs      clean plate capture + push-pull/surface inpainting
     │   ├── src/effect.rs          substitution timeline, particles, compositor, overlays
     │   ├── src/sprites.rs         procedural substitution-log sprite
     │   ├── src/camera.rs          nokhwa webcam feed

@@ -10,7 +10,8 @@ fn main() {
     let seg = args.iter().any(|a| a == "--seg");
     let paths: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let mut hands = HandLandmarker::new(4).expect("hand models");
-    let mut segmenter = if seg { Some(Segmenter::new(4).expect("modnet")) } else { None };
+    let seg_threads: usize = std::env::var("SEG_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let mut segmenter = if seg { Some(Segmenter::new(seg_threads).expect("modnet")) } else { None };
 
     for path in paths {
         let img = image::open(path).expect("image").to_rgb8();

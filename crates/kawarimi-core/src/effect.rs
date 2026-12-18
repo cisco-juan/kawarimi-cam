@@ -1,14 +1,15 @@
 //! The substitution-jutsu effect ("Kawarimi no Jutsu"): the person is replaced by the clean
-//! background plate and a wooden log pops in with smoke, leaves, a shockwave and a flash, then
-//! the log vanishes in a second puff and the live person returns.
+//! background plate and a cel-shaded wooden log pops in with anime poof clouds, impact rays,
+//! leaves, a shockwave and a flash; then the log vanishes in a second poof cloud and the live
+//! person returns.
 //!
 //! All motion is analytic in `t` (no per-frame particle state), so frames are deterministic and
 //! easy to snapshot in tests.
 
-use crate::draw::{Canvas, ease_out_back, hash2, mix_rgb};
-use crate::frame::{Mask, RgbFrame, smoothstep};
-use crate::gesture::{SealUpdate, seal_features};
-use crate::hand::{FINGERTIPS, HAND_CONNECTIONS, Hand};
+use crate::draw::{ease_out_back, hash2, mix_rgb, Canvas};
+use crate::frame::{smoothstep, Mask, RgbFrame};
+use crate::gesture::{seal_features, SealUpdate};
+use crate::hand::{Hand, FINGERTIPS, HAND_CONNECTIONS};
 use crate::sprites::LogSprite;
 
 pub const FX_DURATION: f32 = 2.45;
@@ -54,7 +55,7 @@ impl KawarimiEffect {
         if let Some(bb) = mask.bbox(0.5) {
             let person_h = bb.height() / h;
             let log_h = (person_h * 0.68).clamp(0.32, 0.82);
-            let ax = ((bb.center()[0]) / w).clamp(0.12, 0.88);
+            let ax = (bb.center()[0] / w).clamp(0.12, 0.88);
             // The base sits near the bottom of the person, kept a little above the frame edge.
             let ay = ((bb.y1 - h * 0.015) / h).clamp(0.35, 0.975);
             self.trigger([ax, ay], log_h, seed);
@@ -90,7 +91,7 @@ impl KawarimiEffect {
         if !self.active {
             return 0.0;
         }
-        let appear = smoothstep(0.01, 0.13, self.t);
+        let appear = smoothstep(0.01, 0.12, self.t);
         let leave = 1.0 - smoothstep(FADE_OUT_START, FADE_OUT_START + 0.11, self.t);
         appear * leave
     }
@@ -101,8 +102,8 @@ impl KawarimiEffect {
         }
         // Springy overshoot pop-in.
         let u = ((self.t - 0.01) / 0.26).clamp(0.0, 1.0);
-        let pop = ease_out_back(u, 2.4);
-        let exit = 1.0 + 0.16 * smoothstep(FADE_OUT_START, FADE_OUT_START + 0.11, self.t);
+        let pop = ease_out_back(u, 2.6);
+        let exit = 1.0 + 0.14 * smoothstep(FADE_OUT_START, FADE_OUT_START + 0.11, self.t);
         pop * exit
     }
 
@@ -110,8 +111,8 @@ impl KawarimiEffect {
         if !self.active {
             return 0.0;
         }
-        let wobble = 0.06 * (self.t * 11.0).sin() * (-self.t * 3.4).exp();
-        let tilt = 0.035;
+        let wobble = 0.07 * (self.t * 11.0).sin() * (-self.t * 3.4).exp();
+        let tilt = -0.045;
         tilt + wobble
     }
 
@@ -132,24 +133,26 @@ impl KawarimiEffect {
             return 0.0;
         }
         let u = (self.t / 0.14).clamp(0.0, 1.0);
-        (1.0 - u).powi(2) * 0.68
+        (1.0 - u).powi(2) * 0.58
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Analytic particles
+// Analytic particles: cel-shaded poof clouds + leaves
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-struct Puff {
+struct Cloud {
     spawn: f32,
+    /// Direction from the log base in screen space (0 = right, -PI/2 = up).
     angle: f32,
-    speed: f32,
-    r0: f32,
-    grow: f32,
+    dist0: f32,
+    dist1: f32,
+    /// Cloud radius relative to the log height.
+    radius: f32,
     life: f32,
-    alpha: f32,
-    tint: f32,
+    spin: f32,
+    seed: u32,
     front: bool,
 }
 
@@ -166,48 +169,51 @@ struct Leaf {
 }
 
 struct Burst {
-    puffs: Vec<Puff>,
+    clouds: Vec<Cloud>,
     leaves: Vec<Leaf>,
 }
 
-fn make_burst(seed: u32, t0: f32, count: usize, spread: f32, life_scale: f32) -> Burst {
-    let mut puffs = Vec::with_capacity(count);
-    for i in 0..count {
-        let base = seed.wrapping_mul(31).wrapping_add((i as u32).wrapping_mul(17));
-        let h = |k: u32| hash2(base.wrapping_add(k) as i32, (t0 * 100.0) as i32 * 13 + 7);
-        // Billow out to both sides of the log, leaving the middle readable.
-        let side = if h(1) > 0.5 { 1.0 } else { -1.0 };
-        let lateral = side * (0.30 + 0.70 * h(3));
-        let angle = -std::f32::consts::FRAC_PI_2 + lateral * spread;
-        let r0 = 0.046 + 0.036 * h(4);
-        puffs.push(Puff {
-            spawn: t0 + h(5) * 0.075,
-            angle,
-            speed: 120.0 + 150.0 * h(6),
-            r0,
-            grow: 1.25 + 0.95 * h(7),
-            life: (0.58 + 0.5 * h(8)) * life_scale,
-            alpha: 0.42 + 0.28 * h(9),
-            tint: h(10),
-            front: h(11) > 0.66,
-        });
+fn make_burst(seed: u32, t0: f32, pairs: usize, life_scale: f32, size_scale: f32) -> Burst {
+    let base = seed.wrapping_mul(31);
+    let salt = (t0 * 100.0) as i32 * 13 + 7;
+    let mut clouds = Vec::with_capacity(pairs * 2);
+    for tier in 0..pairs {
+        let elev_base = 0.82 - 0.40 * tier as f32;
+        for side in [-1.0f32, 1.0f32] {
+            let i = clouds.len() as u32;
+            let h = |k: u32| hash2(base.wrapping_add(i.wrapping_mul(17)).wrapping_add(k) as i32, salt);
+            let elev = (elev_base + (h(1) - 0.5) * 0.24).max(0.02);
+            // Right side: angle -elev (up-right). Left side: PI + elev (up-left).
+            let angle = if side > 0.0 { -elev } else { std::f32::consts::PI + elev };
+            clouds.push(Cloud {
+                spawn: t0 + h(2) * 0.06,
+                angle,
+                dist0: 0.13 + 0.05 * h(3),
+                dist1: (0.46 + 0.16 * h(4) + 0.04 * tier as f32) * size_scale,
+                radius: (0.235 + 0.085 * h(5)) * size_scale,
+                life: (0.62 + 0.20 * h(6)) * life_scale,
+                spin: (h(7) - 0.5) * 0.7,
+                seed: seed.wrapping_mul(131).wrapping_add(i.wrapping_mul(977)),
+                // Only the lowest pair puffs in front of the log base; upper clouds flank it.
+                front: tier + 1 >= pairs,
+            });
+        }
     }
-    let mut leaves = Vec::new();
-    for i in 0..6 {
-        let base = seed.wrapping_mul(53).wrapping_add((i as u32).wrapping_mul(29));
-        let h = |k: u32| hash2(base.wrapping_add(k) as i32, (t0 * 100.0) as i32 * 7 + 3);
+    let mut leaves = Vec::with_capacity(6);
+    for i in 0..6u32 {
+        let h = |k: u32| hash2(base.wrapping_mul(53).wrapping_add(i.wrapping_mul(29)).wrapping_add(k) as i32, salt * 7 + 3);
         leaves.push(Leaf {
             spawn: t0 + 0.03 + h(1) * 0.08,
-            angle: -std::f32::consts::FRAC_PI_2 + (h(2) * 2.0 - 1.0) * 1.5,
-            speed: 110.0 + 130.0 * h(3),
+            angle: -std::f32::consts::FRAC_PI_2 + (h(2) * 2.0 - 1.0) * 1.45,
+            speed: (105.0 + 120.0 * h(3)) * (0.8 + 0.2 * size_scale),
             spin: (h(4) * 2.0 - 1.0) * 9.0,
-            rx: 0.022 + 0.012 * h(5),
-            ry: 0.010 + 0.005 * h(6),
-            life: 0.65 + 0.4 * h(7),
+            rx: (0.024 + 0.012 * h(5)) * (0.85 + 0.15 * size_scale),
+            ry: (0.011 + 0.005 * h(6)) * (0.85 + 0.15 * size_scale),
+            life: 0.62 + 0.4 * h(7),
             hue: h(8),
         });
     }
-    Burst { puffs, leaves }
+    Burst { clouds, leaves }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -265,11 +271,12 @@ impl Compositor {
         let fx = input.fx;
         let scale = h as f32 / 480.0;
 
-        // 1. Replace the person with the background plate.
+        // 1. Replace the person with the background plate using a hole-filled, softly grown
+        //    matte (hair and shoulder edges blend out instead of leaving a halo).
         if let (Some(mask), Some(plate)) = (input.mask, input.plate) {
             if mask.width == w && mask.height == h && plate.width == w && plate.height == h {
-                let radius = ((h as f32 / 52.0).round() as usize).clamp(5, 16);
-                let matte = mask.dilate_feather(radius);
+                let radius = ((h as f32 / 105.0).round() as usize).clamp(3, 10);
+                let matte = mask.cover_matte(radius);
                 let cover = fx.cover();
                 for i in 0..w * h {
                     let a = matte.data[i] * cover;
@@ -294,29 +301,45 @@ impl Compositor {
         let log_px = fx.log_height * h as f32;
         let t = fx.t;
 
-        let burst_in = make_burst(fx.seed, 0.0, 16, 1.32, 1.0);
-        let burst_out = make_burst(fx.seed ^ 0x5bd1_e995, FADE_OUT_START + 0.02, 11, 1.2, 0.85);
+        let burst_in = make_burst(fx.seed, 0.0, 3, 1.0, 1.0);
+        let burst_out = make_burst(fx.seed ^ 0x5bd1_e995, FADE_OUT_START + 0.02, 2, 0.9, 0.82);
 
-        // Shockwave rings at the trigger and at the log's exit.
-        let ring_color = [1.0, 0.85, 0.55];
-        for (start, max_r, width0, strength) in [(0.0f32, 0.50f32, 8.0f32, 0.55f32), (0.05, 0.38, 5.5, 0.34), (FADE_OUT_START + 0.04, 0.32, 5.5, 0.34)] {
+        // Expanding shockwave rings at the trigger and at the log's exit.
+        let ring_color = [1.0, 0.88, 0.56];
+        for (start, max_r, width0, strength) in
+            [(0.0f32, 0.50f32, 8.0f32, 0.5f32), (0.05, 0.38, 5.5, 0.3), (FADE_OUT_START + 0.04, 0.30, 5.5, 0.3)]
+        {
             let u = (t - start) / 0.42;
             if u > 0.0 && u < 1.0 {
                 let e = 1.0 - (1.0 - u).powi(3);
                 let r = (0.05 + (max_r - 0.05) * e) * h as f32;
                 let thickness = (width0 * (1.0 - u) + 1.2) * scale;
                 let alpha = (1.0 - u).powi(2) * strength;
-                layer.ring(ax, ay - log_px * 0.10, r, thickness, ring_color, alpha);
+                layer.ring(ax, ay - log_px * 0.12, r, thickness, ring_color, alpha);
             }
         }
 
-        // Smoke behind the log.
+        // Back clouds (behind the log).
         for b in [&burst_in, &burst_out] {
-            for p in &b.puffs {
-                if p.front {
-                    continue;
+            for c in &b.clouds {
+                if !c.front {
+                    draw_cloud_anim(layer, c, ax, ay, log_px, t);
                 }
-                draw_puff(layer, p, ax, ay, log_px, scale, t);
+            }
+        }
+
+        // Impact rays behind the log while it pops in.
+        if t > 0.02 && t < 0.36 {
+            let u = ((t - 0.02) / 0.34).clamp(0.0, 1.0);
+            let alpha = (1.0 - u).powf(1.5) * 0.85;
+            let center_y = ay - log_px * 0.38;
+            let n = 14;
+            for i in 0..n {
+                let ang = i as f32 * std::f32::consts::TAU / n as f32 + 0.19 + (i as f32 * 1.7).sin() * 0.05;
+                let r0 = log_px * (0.46 + 0.30 * u);
+                let len = log_px * (0.36 * (1.0 - u) + 0.05);
+                let hw = (0.055 * log_px * (1.0 - u) + 1.8 * scale).max(1.2);
+                layer.ray(ax, center_y, ang, r0, r0 + len, hw, [1.0, 0.94, 0.72], alpha);
             }
         }
 
@@ -324,10 +347,10 @@ impl Compositor {
         let la = fx.log_alpha();
         if la > 0.01 {
             let sk = fx.log_scale();
-            let sh_rx = log_px * 0.27 * sk;
-            let sh_ry = log_px * 0.055 * sk;
-            layer.ellipse(ax, ay - sh_ry * 0.25, sh_rx, sh_ry, 0.0, [0.0, 0.0, 0.0], 0.28 * la);
-            layer.ellipse(ax, ay - sh_ry * 0.25, sh_rx * 0.7, sh_ry * 0.72, 0.0, [0.0, 0.0, 0.0], 0.25 * la);
+            let sh_rx = log_px * 0.29 * sk;
+            let sh_ry = log_px * 0.06 * sk;
+            layer.ellipse(ax, ay + 1.0, sh_rx, sh_ry, 0.0, [0.0, 0.0, 0.0], 0.26 * la);
+            layer.ellipse(ax, ay + 1.0, sh_rx * 0.72, sh_ry * 0.72, 0.0, [0.0, 0.0, 0.0], 0.24 * la);
         }
 
         // Log sprite.
@@ -336,32 +359,15 @@ impl Compositor {
             layer.blit_transformed(&self.log.canvas, [ax, ay], self.log.anchor, sprite_scale, fx.log_rotation(), la);
         }
 
-        // Smoke in front of the log + leaves.
+        // Front clouds (over the log base) + leaves.
         for b in [&burst_in, &burst_out] {
-            for p in &b.puffs {
-                if !p.front {
-                    continue;
+            for c in &b.clouds {
+                if c.front {
+                    draw_cloud_anim(layer, c, ax, ay, log_px, t);
                 }
-                draw_puff(layer, p, ax, ay, log_px, scale, t);
             }
             for leaf in &b.leaves {
-                let age = t - leaf.spawn;
-                if age <= 0.0 || age >= leaf.life {
-                    continue;
-                }
-                let u = age / leaf.life;
-                let speed = leaf.speed * scale;
-                let g = 260.0 * scale;
-                let x = ax + leaf.angle.cos() * speed * age * (1.0 - 0.25 * u);
-                let y = ay - log_px * 0.15 + leaf.angle.sin() * speed * age + 0.5 * g * age * age;
-                let rot = leaf.spin * age + leaf.angle;
-                let col = if leaf.hue > 0.45 { hex([0.36, 0.72, 0.36]) } else { hex([0.86, 0.62, 0.26]) };
-                let alpha = (1.0 - smoothstep(0.65, 1.0, u)).min(1.0) * 0.95;
-                let rx = leaf.rx * h as f32;
-                let ry = leaf.ry * h as f32;
-                layer.ellipse(x, y, rx + 2.0 * scale, ry + 2.0 * scale, rot, hex([0.16, 0.12, 0.06]), alpha * 0.85);
-                layer.ellipse(x, y, rx, ry, rot, col, alpha);
-                layer.ellipse(x - rx * 0.15, y - ry * 0.2, rx * 0.55, ry * 0.45, rot, mix_rgb(col, [1.0, 1.0, 0.8], 0.35), alpha * 0.7);
+                draw_leaf_particle(layer, leaf, ax, ay, log_px, h as f32, scale, t);
             }
         }
 
@@ -419,8 +425,8 @@ impl Compositor {
             let feats = seal_features(hand, aspect);
             let score = input.seal.and_then(|s| s.per_hand.get(hi).copied()).unwrap_or(feats.score);
             let hot = smoothstep(0.22, 0.80, score);
-            let base = hex([0.42, 0.92, 0.98]);
-            let amber = hex([1.0, 0.68, 0.20]);
+            let base = [0.42, 0.92, 0.98];
+            let amber = [1.0, 0.68, 0.20];
             let col = mix_rgb(base, amber, hot);
             let pt = |i: usize| -> [f32; 2] { [hand.landmarks[i].x * w, hand.landmarks[i].y * h] };
             let is_best = input.seal.and_then(|s| s.hand) == Some(hi) || (input.seal.is_none() && feats.score > 0.0);
@@ -464,9 +470,18 @@ impl Compositor {
                 let a0 = -std::f32::consts::FRAC_PI_2;
                 layer.ring(cx, cy, r, 9.0 * scale, [0.03, 0.05, 0.08], 0.55);
                 if progress > 0.002 {
-                    let col2 = if progress >= 0.999 { hex([1.0, 0.83, 0.42]) } else { amber };
+                    let col2 = if progress >= 0.999 { [1.0, 0.83, 0.42] } else { amber };
                     layer.arc(cx, cy, r, 9.0 * scale, a0 - 0.02, a0 + progress * std::f32::consts::TAU + 0.02, col2, 0.55);
-                    layer.arc(cx, cy, r, 5.5 * scale, a0, a0 + progress * std::f32::consts::TAU, if progress >= 0.999 { [1.0, 0.97, 0.82] } else { [1.0, 0.82, 0.38] }, 1.0);
+                    layer.arc(
+                        cx,
+                        cy,
+                        r,
+                        5.5 * scale,
+                        a0,
+                        a0 + progress * std::f32::consts::TAU,
+                        if progress >= 0.999 { [1.0, 0.97, 0.82] } else { [1.0, 0.82, 0.38] },
+                        1.0,
+                    );
                 }
                 layer.circle(cx, cy, 3.0 * scale, [1.0, 0.95, 0.85], 0.85 * smoothstep(0.06, 0.5, score));
             }
@@ -481,33 +496,97 @@ impl Default for Compositor {
     }
 }
 
-fn draw_puff(layer: &mut Canvas, p: &Puff, ax: f32, ay: f32, log_px: f32, scale: f32, t: f32) {
-    let age = t - p.spawn;
-    if age <= 0.0 || age >= p.life {
+/// A puffy cel-shaded anime smoke cloud: union of lobes with a bold ink outline, flat warm-white
+/// fill, hard shadow shapes on the lower-right and a clean highlight on the upper-left.
+fn draw_cloud(layer: &mut Canvas, cx: f32, cy: f32, r: f32, rot: f32, alpha: f32, seed: u32) {
+    if r <= 3.0 || alpha <= 0.01 {
         return;
     }
-    let u = age / p.life;
-    let ease = 1.0 - (1.0 - u).powi(2);
-    let dist = p.speed * scale * p.life * (0.25 + 0.75 * ease) * 0.55;
-    let x = ax + p.angle.cos() * dist;
-    let y = ay - log_px * 0.14 + p.angle.sin() * dist - 14.0 * scale * ease;
-    // r0 is in frame-height units (0.055..0.10 at 480p), growing to ~2.3x as it billows.
-    let radius = p.r0 * (1.0 + p.grow * ease) * 480.0 * scale;
-    let fade_in = smoothstep(0.0, 0.12, u);
-    let fade_out = 1.0 - smoothstep(0.42, 0.95, u);
-    let alpha = p.alpha * fade_in * fade_out * 0.68;
-    let warm = [1.0, 0.97, 0.92];
-    let cool = [0.80, 0.83, 0.88];
-    let col = mix_rgb(warm, cool, p.tint * 0.6);
-    // Overlapping puffs give a billowy silhouette.
-    layer.puff(x, y, radius, col, alpha);
-    layer.puff(x + radius * 0.34, y + radius * 0.18, radius * 0.72, col, alpha * 0.75);
-    layer.puff(x - radius * 0.30, y - radius * 0.22, radius * 0.62, mix_rgb(col, [1.0, 1.0, 1.0], 0.35), alpha * 0.65);
+    const LOBES: [(f32, f32, f32); 7] = [
+        (0.02, 0.0, 0.60),
+        (-0.58, 0.10, 0.45),
+        (-0.36, -0.42, 0.45),
+        (0.16, -0.48, 0.47),
+        (0.62, -0.04, 0.43),
+        (0.37, 0.33, 0.45),
+        (-0.22, 0.40, 0.47),
+    ];
+    let (s, c) = rot.sin_cos();
+    let map = |lx: f32, ly: f32| -> (f32, f32) { (cx + (lx * c - ly * s) * r, cy + (lx * s + ly * c) * r) };
+    let jitter = |i: usize| -> f32 { (hash2(seed as i32 + i as i32 * 13, 77) - 0.5) * 0.14 };
+    let ink = [0.14, 0.11, 0.10];
+    let white = [0.98, 0.965, 0.935];
+    let shade = [0.80, 0.77, 0.74];
+    let outline_w = (r * 0.085).clamp(2.5, 7.0);
+
+    // 1. Ink silhouette: every lobe grown by the outline width.
+    for (i, &(lx, ly, lr)) in LOBES.iter().enumerate() {
+        let (px, py) = map(lx, ly);
+        layer.circle(px, py, lr * (1.0 + jitter(i)) * r + outline_w, ink, alpha);
+    }
+    // 2. Flat warm-white fills.
+    for (i, &(lx, ly, lr)) in LOBES.iter().enumerate() {
+        let (px, py) = map(lx, ly);
+        layer.circle(px, py, lr * (1.0 + jitter(i)) * r, white, alpha);
+    }
+    // 3. Cel shadow shapes on the lower-right of the lobes (clipped inside the fill by using
+    //    smaller radii shifted toward the lobe center).
+    for (i, &(lx, ly, lr)) in LOBES.iter().enumerate() {
+        let (px, py) = map(lx + 0.07, ly + 0.11);
+        let rr = lr * (1.0 + jitter(i)) * r * 0.64;
+        layer.circle(px, py, rr, shade, alpha * 0.62);
+        let (ix, iy) = map(lx + 0.01, ly + 0.02);
+        layer.circle(ix, iy, rr * 0.72, white, alpha * 0.95);
+    }
+    // 4. Soft highlight bar on the upper-left.
+    let (hx, hy) = map(-0.22, -0.34);
+    layer.ellipse(hx, hy, r * 0.25, r * 0.12, rot - 0.55, [1.0, 1.0, 1.0], alpha * 0.9);
 }
 
-#[inline]
-fn hex(rgb: [f32; 3]) -> [f32; 3] {
-    rgb
+fn draw_cloud_anim(layer: &mut Canvas, c: &Cloud, ax: f32, ay: f32, log_px: f32, t: f32) {
+    let age = t - c.spawn;
+    if age <= 0.0 || age >= c.life {
+        return;
+    }
+    let u = age / c.life;
+    // Quick puff-out with a springy overshoot, drifting outward and slightly up.
+    let ease = 1.0 - (1.0 - u).powf(2.2);
+    let pop = ease_out_back((age / 0.20).clamp(0.0, 1.0), 1.7);
+    let dist = (c.dist0 + (c.dist1 - c.dist0) * ease) * log_px;
+    let cx = ax + c.angle.cos() * dist;
+    let cy = ay - log_px * 0.12 + c.angle.sin() * dist * 0.86 - 0.05 * log_px * ease;
+    let radius = c.radius * log_px * pop * (0.70 + 0.36 * ease);
+    let alpha = smoothstep(0.0, 0.06, u) * (1.0 - smoothstep(0.72, 0.99, u));
+    let rot = c.spin * age * 0.35;
+    draw_cloud(layer, cx, cy, radius, rot, alpha, c.seed);
+}
+
+fn draw_leaf_particle(layer: &mut Canvas, leaf: &Leaf, ax: f32, ay: f32, log_px: f32, h: f32, scale: f32, t: f32) {
+    let age = t - leaf.spawn;
+    if age <= 0.0 || age >= leaf.life {
+        return;
+    }
+    let u = age / leaf.life;
+    let speed = leaf.speed * scale;
+    let g = 250.0 * scale;
+    let x = ax + leaf.angle.cos() * speed * age * (1.0 - 0.25 * u);
+    let y = ay - log_px * 0.16 + leaf.angle.sin() * speed * age + 0.5 * g * age * age;
+    let rot = leaf.spin * age + leaf.angle;
+    let (s, co) = rot.sin_cos();
+    let (px, py) = (-s, co);
+    let rx = leaf.rx * h;
+    let ry = leaf.ry * h;
+    let alpha = (1.0 - smoothstep(0.68, 1.0, u)).min(1.0);
+    let dark = [0.24, 0.45, 0.18];
+    let mid = if leaf.hue > 0.45 { [0.30, 0.68, 0.27] } else { [0.80, 0.56, 0.20] };
+    let light = if leaf.hue > 0.45 { [0.62, 0.86, 0.42] } else { [0.95, 0.78, 0.42] };
+    let ink = [0.11, 0.08, 0.06];
+    // Ink outline, dark base, mid tone and light highlight band.
+    layer.ellipse(x, y, rx + 2.6 * scale, ry + 2.6 * scale, rot, ink, alpha);
+    layer.ellipse(x, y, rx, ry, rot, dark, alpha);
+    layer.ellipse(x - px * ry * 0.16 - co * rx * 0.04, y - py * ry * 0.16 - s * rx * 0.04, rx * 0.90, ry * 0.74, rot, mid, alpha);
+    layer.ellipse(x - px * ry * 0.34 - co * rx * 0.14, y - py * ry * 0.34 - s * rx * 0.14, rx * 0.58, ry * 0.32, rot, light, alpha * 0.95);
+    layer.line(x - co * rx * 0.85, y - s * rx * 0.85, x + co * rx * 0.75, y + s * rx * 0.75, 1.6, light, alpha * 0.8);
 }
 
 fn shift_frame(frame: &mut RgbFrame, dx: i32, dy: i32, scratch: &mut Vec<u8>) {
@@ -623,7 +702,7 @@ mod tests {
                 }
             }
         }
-        assert!(log_pixels > 80, "log sprite + smoke should paint pixels around the anchor: {log_pixels}");
+        assert!(log_pixels > 80, "log sprite + clouds should paint pixels around the anchor: {log_pixels}");
 
         // Once the effect finishes the live frame is restored untouched.
         while fx.update(0.05) {}
@@ -655,7 +734,7 @@ mod tests {
         let mut fx = KawarimiEffect::new();
         fx.trigger([0.5, 0.9], 0.5, 9);
         fx.t = 0.0;
-        assert!(fx.flash_alpha() > 0.5);
+        assert!(fx.flash_alpha() > 0.4);
         fx.t = 0.14;
         assert_eq!(fx.flash_alpha(), 0.0);
         fx.t = 0.01;
@@ -663,5 +742,33 @@ mod tests {
         assert!(s[0].abs() + s[1].abs() > 0.0);
         fx.t = 0.6;
         assert_eq!(fx.shake_px(480.0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn poof_cloud_has_ink_outline_and_white_core() {
+        // At the burst, a cloud is drawn with dark ink outline pixels and warm-white fill pixels
+        // around the anchor.
+        let mut layer = Canvas::new(200, 200);
+        let mut burst = make_burst(7, 0.0, 3, 1.0, 1.0);
+        for c in &mut burst.clouds {
+            c.spawn = 0.0;
+            c.life = 1.0;
+        }
+        for c in &burst.clouds {
+            draw_cloud_anim(&mut layer, c, 100.0, 150.0, 100.0, 0.25);
+        }
+        let mut ink = 0;
+        let mut white = 0;
+        for p in &layer.px {
+            if p[3] > 0.5 {
+                if p[0] < 0.2 && p[1] < 0.2 {
+                    ink += 1;
+                } else if p[0] > 0.85 && p[1] > 0.85 {
+                    white += 1;
+                }
+            }
+        }
+        assert!(ink > 100, "clouds should have a visible ink outline ({ink} dark px)");
+        assert!(white > 300, "clouds should have a visible white fill ({white} light px)");
     }
 }

@@ -418,7 +418,7 @@ fn run_capture(dir: &str, camera_index: u32, demo: bool, seconds: f32) -> i32 {
             return 1;
         }
     };
-    let opts = ProcessOptions { mirror: false, show_skeleton: true, sensitivity: Sensitivity::Normal, max_hands: 2, seg_interval: 0.22 };
+    let opts = ProcessOptions { mirror: false, show_skeleton: true, sensitivity: Sensitivity::Normal, max_hands: 2 };
     let start = Instant::now();
     let mut last = start;
     let mut last_log = start;

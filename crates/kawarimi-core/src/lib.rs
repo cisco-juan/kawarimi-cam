@@ -13,3 +13,4 @@ pub mod effect;
 pub mod demo;
 pub mod engine;
 pub mod demo_runtime;
+pub mod matte;

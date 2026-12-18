@@ -111,12 +111,21 @@ fn run_camera(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Co
         let mut trigger_serial = 0u32;
         let mut thumb_serial = 0u64;
         let mut errors = 0u32;
-        let seg_interval: f32 = std::env::var("KAWARIMI_SEG_INTERVAL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.22);
+        let started_at = Instant::now();
+        let mut auto_recapture_done = false;
 
         loop {
             if controls.recapture.swap(false, Ordering::Relaxed) {
                 engine.begin_recapture();
                 thumb_serial = 0; // allow re-sending the new plate thumbnail
+            }
+            // First-run onboarding: once the matte is warm, ask the user to step out of frame so
+            // a clean background plate is captured before they cast the jutsu.
+            if !auto_recapture_done && engine.has_matte() && started_at.elapsed() >= Duration::from_millis(900) {
+                auto_recapture_done = true;
+                if !engine.background().is_locked() && engine.background().countdown.is_none() {
+                    engine.begin_recapture();
+                }
             }
             let frame = match cam.next_frame() {
                 Ok(f) => f,
@@ -144,7 +153,6 @@ fn run_camera(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Co
                 show_skeleton: controls.show_skeleton.load(Ordering::Relaxed),
                 sensitivity: Sensitivity::from_u8(controls.sensitivity.load(Ordering::Relaxed)),
                 max_hands: 2,
-                seg_interval,
             };
             if controls.trigger.swap(false, Ordering::Relaxed) {
                 engine.request_trigger();

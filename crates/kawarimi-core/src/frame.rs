@@ -348,6 +348,24 @@ impl Mask {
         out
     }
 
+    /// Matte used to hide a person behind the background plate. A short pre-blur removes
+    /// isolated matte specks/wisps (hair noise), then the cleaned silhouette is grown by roughly
+    /// `radius * 0.6` pixels with a soft feather so hair and shoulders fade out cleanly.
+    pub fn cover_matte(&self, radius: usize) -> Mask {
+        let radius = radius.max(2);
+        let pre = self.box_blur((radius / 2).max(1));
+        let mut cleaned = Mask::new(self.width, self.height);
+        for (o, &b) in cleaned.data.iter_mut().zip(pre.data.iter()) {
+            *o = smoothstep(0.12, 0.48, b);
+        }
+        let grown = cleaned.box_blur(radius);
+        let mut out = Mask::new(self.width, self.height);
+        for i in 0..out.data.len() {
+            out.data[i] = smoothstep(0.06, 0.44, grown.data[i]).max(cleaned.data[i]);
+        }
+        out
+    }
+
     /// Expand and feather a soft matte: blur then remap so the rim is pushed outward a few
     /// pixels (hiding hair/edge halo) and the transition stays soft.
     pub fn dilate_feather(&self, radius: usize) -> Mask {
@@ -372,4 +390,35 @@ pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[inline]
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_matte_removes_specks_and_grows_the_silhouette() {
+        let mut m = Mask::new(80, 60);
+        for y in 20..50 {
+            for x in 25..45 {
+                m.set(x, y, 1.0);
+            }
+        }
+        // Isolated noisy specks (hair wisps far from the body) and an interior hole.
+        for (x, y) in [(56usize, 28usize), (59, 30), (12, 44), (9, 47), (24, 33), (26, 34)] {
+            m.set(x, y, 0.5);
+        }
+        m.set(35, 35, 0.0);
+        let cover = m.cover_matte(5);
+        // Specks disappear.
+        assert!(cover.get(56, 28) < 0.05, "speck leaked: {}", cover.get(56, 28));
+        assert!(cover.get(59, 30) < 0.05);
+        assert!(cover.get(12, 44) < 0.05);
+        // The interior hole is closed.
+        assert!(cover.get(35, 35) > 0.95, "interior hole not filled: {}", cover.get(35, 35));
+        // The silhouette grows outward (pixel just outside the old edge) and stays transparent far away.
+        assert!(cover.get(23, 35) > 0.15, "edge did not grow: {}", cover.get(23, 35));
+        assert!(cover.get(45, 35) > 0.15, "right edge did not grow: {}", cover.get(45, 35));
+        assert!(cover.get(4, 4) < 0.01);
+    }
 }

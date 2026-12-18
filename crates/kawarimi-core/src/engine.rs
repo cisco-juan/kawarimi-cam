@@ -1,15 +1,21 @@
 //! Frame pipeline: hands + matting -> seal tracker -> background capture -> substitution
-//! effect -> display frame. Pure CPU, synchronous, no UI dependencies (unit-testable and reused
-//! by the Rune app's worker thread).
+//! effect -> display frame. Pure CPU, no UI dependencies (unit-testable and reused by the Rune
+//! app's worker thread).
+//!
+//! MODNet matting runs on a dedicated latest-wins thread (`MatteService`), so the compositor loop
+//! never waits for the ~100 ms matte: it renders at camera rate with the newest available matte,
+//! and asks for a fresh matte only at the instant the effect triggers.
 
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::background::{complete_plate, BackgroundModel};
 use crate::effect::{Compositor, ComposeInput, KawarimiEffect};
 use crate::frame::{Mask, RgbFrame};
 use crate::gesture::{SealConfig, SealTracker, SealUpdate};
 use crate::hand::Hand;
-use crate::models::Engine as Models;
+use crate::matte::{MatteResult, MatteService};
+use crate::models::{HandLandmarker, Segmenter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sensitivity {
@@ -58,13 +64,11 @@ pub struct ProcessOptions {
     pub show_skeleton: bool,
     pub sensitivity: Sensitivity,
     pub max_hands: usize,
-    /// Minimum seconds between MODNet passes (the matte is reused in between).
-    pub seg_interval: f32,
 }
 
 impl Default for ProcessOptions {
     fn default() -> Self {
-        Self { mirror: true, show_skeleton: true, sensitivity: Sensitivity::Normal, max_hands: 2, seg_interval: 0.22 }
+        Self { mirror: true, show_skeleton: true, sensitivity: Sensitivity::Normal, max_hands: 2 }
     }
 }
 
@@ -83,44 +87,50 @@ pub struct ProcessOutput {
     /// Person coverage of the latest matte.
     pub coverage: f32,
     pub hands_ms: f32,
+    /// Time of the newest matte completed on this frame (0 if the matte thread did not finish a
+    /// new one during this frame).
     pub seg_ms: f32,
     /// Effects that fired on this frame (for UI flourishes).
     pub triggered: bool,
 }
 
 pub struct JutsuEngine {
-    models: Models,
+    hands: HandLandmarker,
+    matte: MatteService,
     background: BackgroundModel,
     tracker: SealTracker,
     effect: KawarimiEffect,
     compositor: Compositor,
-    mask: Option<Mask>,
-    seg_accum: f32,
+    mask: Option<MatteResult>,
+    frame_seq: u64,
     fx_plate: Option<RgbFrame>,
     fx_seed: u32,
     manual_trigger: bool,
     sensitivity: Sensitivity,
     last_hands_ms: f32,
-    last_seg_ms: f32,
+    last_mask_seq_seen: u64,
 }
 
 impl JutsuEngine {
     pub fn new(hand_threads: usize, seg_threads: usize, width: usize, height: usize) -> Result<Self, String> {
-        let models = Models::new(hand_threads, seg_threads)?;
+        let hands = HandLandmarker::new(hand_threads)?;
+        let segmenter = Segmenter::new(seg_threads)?;
+        let matte = MatteService::new(segmenter);
         Ok(Self {
-            models,
+            hands,
+            matte,
             background: BackgroundModel::new(width, height),
             tracker: SealTracker::default(),
             effect: KawarimiEffect::new(),
             compositor: Compositor::new(),
             mask: None,
-            seg_accum: 1e9,
+            frame_seq: 0,
             fx_plate: None,
             fx_seed: 0x9e37_79b9,
             manual_trigger: false,
             sensitivity: Sensitivity::Normal,
             last_hands_ms: 0.0,
-            last_seg_ms: 0.0,
+            last_mask_seq_seen: 0,
         })
     }
 
@@ -136,6 +146,12 @@ impl JutsuEngine {
         self.effect.active
     }
 
+    /// True once at least one matte from the matte thread is available (used to time the
+    /// automatic recapture countdown slightly after start-up).
+    pub fn has_matte(&self) -> bool {
+        self.mask.is_some()
+    }
+
     /// Start the 3-second "step out of frame" recapture countdown.
     pub fn begin_recapture(&mut self) {
         self.background.begin_recapture();
@@ -146,23 +162,38 @@ impl JutsuEngine {
         self.manual_trigger = true;
     }
 
-    pub fn set_compositor_options(&mut self, show_skeleton: bool) {
-        self.compositor.show_skeleton = show_skeleton;
+    /// Block (bounded) until the matte thread delivers a matte for `frame_seq`.
+    fn wait_fresh_matte(&mut self, frame_seq: u64, timeout: Duration) {
+        if let Some(fresh) = self.matte.wait_for(frame_seq, timeout) {
+            if self.mask.as_ref().map_or(true, |m| fresh.seq >= m.seq) {
+                self.last_mask_seq_seen = fresh.seq;
+                self.mask = Some(fresh);
+            }
+        }
     }
 
-    /// Cheap per-frame pass used by callers that only need to look at the live feed, e.g. the
-    /// camera preview while the worker warms up. (Kept public for tooling.)
     pub fn process(&mut self, frame: RgbFrame, dt: f32, opts: &ProcessOptions) -> ProcessOutput {
-        let aspect_check = frame.width as f32 / frame.height.max(1) as f32;
-        let _ = aspect_check;
         if opts.sensitivity != self.sensitivity {
             self.sensitivity = opts.sensitivity;
             self.tracker.cfg = opts.sensitivity.seal_config();
         }
 
+        // 0. Hand the frame to the matte thread (latest-wins); collect any newly finished matte.
+        self.frame_seq += 1;
+        let seq = self.frame_seq;
+        self.matte.submit(seq, frame.clone());
+        let mut seg_ms = 0.0;
+        if let Some(latest) = self.matte.latest() {
+            if latest.seq > self.last_mask_seq_seen {
+                self.last_mask_seq_seen = latest.seq;
+                seg_ms = latest.ms;
+                self.mask = Some(latest);
+            }
+        }
+
         // 1. Hands (every frame).
         let t_hands = Instant::now();
-        let hands: Vec<Hand> = self.models.hands.detect(&frame, opts.max_hands.max(1)).unwrap_or_default();
+        let hands: Vec<Hand> = self.hands.detect(&frame, opts.max_hands.max(1)).unwrap_or_default();
         self.last_hands_ms = t_hands.elapsed().as_secs_f32() * 1000.0;
 
         // 2. Seal tracker.
@@ -176,42 +207,32 @@ impl JutsuEngine {
             }
         }
 
-        // 3. Person matte (throttled; reused in between, but always refreshed on a trigger frame
-        // so the substitution starts from the sharpest mask).
-        self.seg_accum += dt.max(0.0);
-        let interval = if self.effect.active { opts.seg_interval.min(0.18) } else { opts.seg_interval };
-        let due = self.mask.is_none() || self.seg_accum >= interval || (triggered && !self.effect.active);
-        let mut seg_ms = 0.0;
-        if due {
-            self.seg_accum = 0.0;
-            let t_seg = Instant::now();
-            if let Ok(m) = self.models.segmenter.segment(&frame) {
-                self.mask = Some(m);
-            }
-            seg_ms = t_seg.elapsed().as_secs_f32() * 1000.0;
-            self.last_seg_ms = seg_ms;
+        // 3. Background plate capture, using the freshest matte we have.
+        if let Some(m) = &self.mask {
+            self.background.observe(&frame, &m.mask, dt);
         }
 
-        // 4. Background plate capture.
-        if let Some(mask) = &self.mask {
-            self.background.observe(&frame, mask, dt);
-        }
-
-        // 4b. Fire the effect (after the matte refresh so the mask is current).
+        // 4. Fire the effect. The matte thread runs continuously (~8 Hz), so the latest matte
+        //    already reflects the held seal pose; only at cold start (no matte yet) do we wait
+        //    briefly for the first one so the substitution never starts maskless.
         if triggered && !self.effect.active {
-            self.compositor.show_skeleton = opts.show_skeleton;
+            if self.mask.is_none() {
+                self.wait_fresh_matte(seq, Duration::from_millis(450));
+            }
+            let current_mask: Option<Arc<Mask>> = self.mask.as_ref().map(|m| m.mask.clone());
             let plate = if let Some(p) = self.background.plate() {
                 p.frame()
-            } else if let Some(mask) = &self.mask {
-                // No clean plate yet: keep the visible background and fill the person area by
-                // bleeding the surrounding room colours inward.
-                complete_plate(&frame, mask).frame()
+            } else if let Some(mask) = &current_mask {
+                // No clean plate yet: use everything collected so far plus this frame's
+                // background pixels, and reconstruct the person area by inpainting from the
+                // surrounding room.
+                self.background.plate_from_history_with(Some((&frame, mask))).frame()
             } else {
                 RgbFrame::filled(frame.width, frame.height, [20, 24, 34])
             };
             self.fx_plate = Some(plate);
             self.fx_seed = self.fx_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            if let Some(mask) = &self.mask {
+            if let Some(mask) = &current_mask {
                 self.effect.trigger_for_mask(mask, self.fx_seed);
             } else {
                 self.effect.trigger([0.5, 0.92], 0.55, self.fx_seed);
@@ -231,7 +252,8 @@ impl JutsuEngine {
         self.compositor.show_skeleton = opts.show_skeleton;
         {
             let plate = if self.effect.active { self.fx_plate.as_ref() } else { None };
-            let input = ComposeInput { frame: &frame, mask: self.mask.as_ref(), hands: &hands, seal: Some(&seal), plate, fx: &self.effect };
+            let mask_ref = self.mask.as_ref().map(|m| m.mask.as_ref());
+            let input = ComposeInput { frame: &frame, mask: mask_ref, hands: &hands, seal: Some(&seal), plate, fx: &self.effect };
             self.compositor.compose(&input, &mut out);
         }
         if opts.mirror {
@@ -242,7 +264,7 @@ impl JutsuEngine {
             Some(p) => (true, p.clean, p.coverage),
             None => (false, false, self.background.collected_coverage()),
         };
-        let coverage = self.mask.as_ref().map(|m| m.coverage(0.45)).unwrap_or(0.0);
+        let coverage = self.mask.as_ref().map(|m| m.mask.coverage(0.45)).unwrap_or(0.0);
 
         ProcessOutput {
             frame: out,
@@ -260,13 +282,26 @@ impl JutsuEngine {
             triggered,
         }
     }
+
+    /// Run one frame through the matte thread synchronously (still-image tooling).
+    pub fn segment_sync(&mut self, frame: &RgbFrame) -> Result<Arc<Mask>, String> {
+        self.frame_seq += 1;
+        let seq = self.frame_seq;
+        self.matte.submit(seq, frame.clone());
+        self.matte.wait_for(seq, Duration::from_secs(5)).map(|r| r.mask).ok_or_else(|| "matte worker timed out".to_string())
+    }
+
+    /// Detect hands on a still frame (still-image tooling).
+    pub fn detect_hands(&mut self, frame: &RgbFrame, max_hands: usize) -> Vec<Hand> {
+        self.hands.detect(frame, max_hands).unwrap_or_default()
+    }
 }
 
 /// Render a single still image through the effect for `--probe-image` (testing/demo tool):
-/// segment the person, treat the visible background as the plate (blur-filling the person),
+/// segment the person, treat the visible background as the plate (inpainting the person area),
 /// trigger the substitution and return the composed frame at `t` seconds.
 pub fn probe_image_effect(engine: &mut JutsuEngine, frame: &RgbFrame, t: f32, seed: u32) -> Result<(RgbFrame, Mask, [f32; 2]), String> {
-    let mask = engine.models.segmenter.segment(frame)?;
+    let mask = engine.segment_sync(frame)?;
     let plate = complete_plate(frame, &mask);
     let mut fx = KawarimiEffect::new();
     fx.trigger_for_mask(&mask, seed);
@@ -274,8 +309,8 @@ pub fn probe_image_effect(engine: &mut JutsuEngine, frame: &RgbFrame, t: f32, se
     fx.t = t;
     let plate_frame = plate.frame();
     let mut out = RgbFrame::new(frame.width, frame.height);
-    let hands: Vec<Hand> = engine.models.hands.detect(frame, 2).unwrap_or_default();
+    let hands = engine.detect_hands(frame, 2);
     let input = ComposeInput { frame, mask: Some(&mask), hands: &hands, seal: None, plate: Some(&plate_frame), fx: &fx };
     engine.compositor.compose(&input, &mut out);
-    Ok((out, mask, anchor))
+    Ok((out, (*mask).clone(), anchor))
 }

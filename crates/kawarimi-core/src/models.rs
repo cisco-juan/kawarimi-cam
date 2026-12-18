@@ -382,18 +382,6 @@ impl HandLandmarker {
     }
 }
 
-/// Full hand pipeline plus MODNet matting. Kept together so one worker thread owns both sessions.
-pub struct Engine {
-    pub hands: HandLandmarker,
-    pub segmenter: Segmenter,
-}
-
-impl Engine {
-    pub fn new(hand_threads: usize, seg_threads: usize) -> MResult<Self> {
-        Ok(Self { hands: HandLandmarker::new(hand_threads)?, segmenter: Segmenter::new(seg_threads)? })
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // MODNet person matting
 // ---------------------------------------------------------------------------------------------
@@ -419,13 +407,18 @@ impl Segmenter {
     pub fn new(intra_threads: usize) -> MResult<Self> {
         let env = make_env()?;
         let session = make_session(&env, MODNET_MODEL, intra_threads, "modnet model")?;
-        let short_side = std::env::var("KAWARIMI_SEG_SIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(320usize).clamp(128, 1024);
+        let short_side = std::env::var("KAWARIMI_SEG_SIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(384usize).clamp(128, 1024);
         Ok(Self { _env: env, session, short_side, last_ms: 0.0 })
     }
 
     /// Soft person matte at the frame's resolution (1 = person, 0 = background).
     pub fn segment(&mut self, frame: &RgbFrame) -> MResult<Mask> {
-        let (iw, ih) = modnet_input_size(frame.width, frame.height, self.short_side);
+        self.segment_with(frame, self.short_side)
+    }
+
+    /// Like [`Self::segment`] with an explicit short-side resolution for the model input.
+    pub fn segment_with(&mut self, frame: &RgbFrame, short_side: usize) -> MResult<Mask> {
+        let (iw, ih) = modnet_input_size(frame.width, frame.height, short_side);
         let resized = frame.resize(iw, ih);
         let plane = iw * ih;
         let mut blob = vec![0.0f32; 3 * plane];

@@ -92,6 +92,72 @@ impl Canvas {
         }
     }
 
+    /// Ellipse outline (stroked ring) with rotation.
+    pub fn ellipse_ring(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, rot: f32, thickness: f32, rgb: [f32; 3], a: f32) {
+        if rx <= 0.0 || ry <= 0.0 || thickness <= 0.0 {
+            return;
+        }
+        let ext = rx.max(ry) + thickness + 2.0;
+        let x0 = (cx - ext).floor().max(0.0) as usize;
+        let x1 = (cx + ext).ceil().min(self.w as f32 - 1.0).max(0.0) as usize;
+        let y0 = (cy - ext).floor().max(0.0) as usize;
+        let y1 = (cy + ext).ceil().min(self.h as f32 - 1.0).max(0.0) as usize;
+        if x1 < x0 || y1 < y0 || cx + ext < 0.0 || cy + ext < 0.0 {
+            return;
+        }
+        let (s, c) = rot.sin_cos();
+        let half = thickness * 0.5;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let u = dx * c + dy * s;
+                let v = -dx * s + dy * c;
+                let k = ((u / rx) * (u / rx) + (v / ry) * (v / ry)).sqrt();
+                let d = (k - 1.0) * rx.min(ry);
+                let cov = (half - d.abs() + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(x, y, rgb, a * cov);
+                }
+            }
+        }
+    }
+
+    /// Tapered burst ray from radius `r0` (widest at `half_width`) to a point at `r1`.
+    pub fn ray(&mut self, cx: f32, cy: f32, angle: f32, r0: f32, r1: f32, half_width: f32, rgb: [f32; 3], a: f32) {
+        if r1 <= r0 + 0.5 || half_width <= 0.05 {
+            return;
+        }
+        let x0 = (cx - r1 - 1.0).floor().max(0.0) as usize;
+        let x1 = (cx + r1 + 1.0).ceil().min(self.w as f32 - 1.0).max(0.0) as usize;
+        let y0 = (cy - r1 - 1.0).floor().max(0.0) as usize;
+        let y1 = (cy + r1 + 1.0).ceil().min(self.h as f32 - 1.0).max(0.0) as usize;
+        if x1 < x0 || y1 < y0 || cx + r1 < 0.0 || cy + r1 < 0.0 {
+            return;
+        }
+        let (s, c) = angle.sin_cos();
+        let len = r1 - r0;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let along = dx * c + dy * s;
+                let perp = (-dx * s + dy * c).abs();
+                if along < r0 || along > r1 {
+                    continue;
+                }
+                let t = (along - r0) / len;
+                let hw = half_width * (1.0 - t);
+                let cov_p = (hw - perp + 0.5).clamp(0.0, 1.0);
+                let cov_r = (along - r0 + 0.5).clamp(0.0, 1.0) * (r1 - along + 0.5).clamp(0.0, 1.0);
+                let cov = cov_p * cov_r;
+                if cov > 0.0 {
+                    self.blend(x, y, rgb, a * cov);
+                }
+            }
+        }
+    }
+
     /// Very soft radial puff (smoke): maximum alpha in the center, smoothly zero at `r`.
     pub fn puff(&mut self, cx: f32, cy: f32, r: f32, rgb: [f32; 3], a: f32) {
         if r <= 0.0 {
