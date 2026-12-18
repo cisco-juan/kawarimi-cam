@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kawarimi_core::sprites::SubstitutionKind;
 use rune::{AppHandle, NativeSurface, Pixels};
@@ -44,6 +44,9 @@ pub struct Hud {
     pub camera_label: String,
     pub cam_error: Option<String>,
     pub model_error: Option<String>,
+    pub vcam_active: bool,
+    pub vcam_device: String,
+    pub vcam_error: Option<String>,
     pub demo: bool,
     pub trigger_serial: u32,
     pub plate_serial: u64,
@@ -74,6 +77,9 @@ impl Default for Hud {
             camera_label: "640×480".into(),
             cam_error: None,
             model_error: None,
+            vcam_active: false,
+            vcam_device: String::new(),
+            vcam_error: None,
             demo: false,
             trigger_serial: 0,
             plate_serial: 0,
@@ -91,6 +97,7 @@ pub struct Controls {
     pub trigger_clones: AtomicBool,
     pub recapture: AtomicBool,
     pub retry_camera: AtomicBool,
+    pub virtual_camera: AtomicBool,
     /// Fitted 384x384 RGBA8 custom sprite shared with the worker (`None` clears it).
     pub custom_sprite: std::sync::Mutex<Option<Arc<Vec<u8>>>>,
 }
@@ -106,6 +113,7 @@ impl Controls {
             trigger_clones: AtomicBool::new(false),
             recapture: AtomicBool::new(false),
             retry_camera: AtomicBool::new(false),
+            virtual_camera: AtomicBool::new(settings.virtual_camera),
             custom_sprite: std::sync::Mutex::new(None),
         }
     }
@@ -143,6 +151,8 @@ pub struct State {
     /// Latest background plate thumbnail (from the worker).
     pub plate_thumb: Pixels,
     pub plate_thumb_serial: u64,
+    /// Shared progress/result of the one-click v4l2loopback module loader (pkexec subprocess).
+    pub vcam_setup: Arc<Mutex<VcamSetup>>,
     /// Set when launched with a named headless scene.
     pub scene: Option<SceneKind>,
     /// Windowed `--demo` mode (animated demo feed instead of the camera).
@@ -150,6 +160,72 @@ pub struct State {
     pub camera_index: u32,
     /// True for `--snap` / `--tree` / other Rune headless invocations.
     pub headless: bool,
+}
+
+/// Status of the one-click `modprobe v4l2loopback` helper launched from the settings modal.
+#[derive(Clone, Debug, Default)]
+pub struct VcamSetup {
+    pub running: bool,
+    pub result: Option<Result<(), String>>,
+}
+
+fn lock_setup(setup: &Mutex<VcamSetup>) -> std::sync::MutexGuard<'_, VcamSetup> {
+    setup.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Run `pkexec sh -c "<modprobe …>"` once; the polkit agent asks the user for a password.
+fn run_vcam_setup() -> Result<(), String> {
+    let output = std::process::Command::new("pkexec")
+        .arg("sh")
+        .arg("-c")
+        .arg(kawarimi_core::vcam::modprobe_shell_command())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim().to_string()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().to_string()
+    } else {
+        format!("pkexec exited with {}", output.status)
+    };
+    Err(detail)
+}
+
+/// Start the one-click module loader if it is not already running. The background thread stores
+/// its outcome in `s.vcam_setup` and wakes the UI.
+pub fn start_vcam_setup(s: &mut State) {
+    let setup = Arc::clone(&s.vcam_setup);
+    {
+        let mut guard = lock_setup(&setup);
+        if guard.running {
+            return;
+        }
+        guard.running = true;
+        guard.result = None;
+    }
+    let handle = s.handle.clone();
+    let setup_for_thread = Arc::clone(&setup);
+    let spawned = std::thread::Builder::new()
+        .name("vcam-setup".into())
+        .spawn(move || {
+            let result = run_vcam_setup();
+            {
+                let mut guard = lock_setup(&setup_for_thread);
+                guard.running = false;
+                guard.result = Some(result);
+            }
+            handle.update(|_s, _tx| {});
+        });
+    if let Err(e) = spawned {
+        let mut guard = lock_setup(&setup);
+        guard.running = false;
+        guard.result = Some(Err(e.to_string()));
+    }
 }
 
 impl State {

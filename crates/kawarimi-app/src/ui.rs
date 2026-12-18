@@ -13,7 +13,7 @@ use rune::{
 
 use crate::i18n;
 use crate::settings::{Language, Settings};
-use crate::state::{SceneKind, State};
+use crate::state::{start_vcam_setup, SceneKind, State};
 
 // Fixed layout geometry (window 1200x760).
 pub const WIN_W: f32 = 1200.0;
@@ -291,8 +291,25 @@ fn stage(s: &State) -> El {
             .child(text(live_label).font(mono(10.0, 700.0, 1.5)).color(TEXT)),
     );
     top = top.child(el().grow(1.0));
-    // Right chips: hands + camera label.
-    top = top.child(
+    // Right chips: optional virtual-camera badge + hands + camera label.
+    let mut right_chips = row().key("top-right-chips").center_y().gap(6.0);
+    if hud.vcam_active {
+        right_chips = right_chips.child(
+            row()
+                .key("vcam-chip")
+                .center_y()
+                .gap(6.0)
+                .px(10.0)
+                .h(30.0)
+                .radius(15.0)
+                .fill(GREEN.alpha(0.16))
+                .border(1.0, GREEN.alpha(0.5))
+                .backdrop_blur(14.0)
+                .child(el().size(6.0, 6.0).radius(3.0).fill(GREEN))
+                .child(text(strs.virtual_camera_chip).font(mono(10.0, 700.0, 1.5)).color(GREEN)),
+        );
+    }
+    right_chips = right_chips.child(
         row()
             .center_y()
             .gap(6.0)
@@ -306,6 +323,7 @@ fn stage(s: &State) -> El {
             .child(el().size(3.0, 3.0).radius(1.5).fill(FAINT))
             .child(text(format!("{} · {:.0} FPS", hud.camera_label, hud.fps.max(0.0))).font(mono(10.0, 600.0, 1.1)).color(MUTED)),
     );
+    top = top.child(right_chips);
     stage = stage.child(top);
 
     // Bottom-left gesture hint: both seals, hidden while casting or holding a seal.
@@ -876,6 +894,12 @@ fn toggle_mirror(s: &mut State) {
     s.persist_settings();
 }
 
+fn toggle_vcam(s: &mut State) {
+    s.settings.virtual_camera = !s.settings.virtual_camera;
+    s.controls.virtual_camera.store(s.settings.virtual_camera, Ordering::Relaxed);
+    s.persist_settings();
+}
+
 fn select_kind(s: &mut State, kind: SubstitutionKind) {
     if s.settings.substitution_kind != kind {
         s.settings.substitution_kind = kind;
@@ -1076,6 +1100,142 @@ fn toggle_row(
         .child(toggle_switch(key, on, a11y, toggle))
 }
 
+fn vcam_dot(color: Color) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(color)
+}
+
+/// Keep long ffmpeg diagnostics readable inside the modal while preserving the start of the error.
+fn truncate_detail(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+/// Live virtual-camera status shown below the toggle (nothing when the feature is off).
+fn vcam_status_block(s: &State) -> Option<El> {
+    if !s.settings.virtual_camera {
+        return None;
+    }
+    let lang = s.settings.language;
+    let strs = i18n::strings(lang);
+    let hud = &s.hud;
+    let mut block = col()
+        .key("vcam-status")
+        .w_full()
+        .padding(12.0)
+        .gap(7.0)
+        .radius(14.0)
+        .fill(PANEL_2)
+        .border(1.0, BORDER);
+
+    if hud.vcam_active {
+        let device = if hud.vcam_device.is_empty() {
+            "Kawarimi Cam".to_string()
+        } else {
+            hud.vcam_device.clone()
+        };
+        block = block
+            .border(1.0, GREEN.alpha(0.45))
+            .child(
+                row().w_full().center_y().gap(8.0)
+                    .child(vcam_dot(GREEN))
+                    .child(text(i18n::vcam_streaming(lang, &device)).font(body(12.5, 650.0)).color(GREEN)),
+            )
+            .child(text(strs.vcam_meeting_hint).font(body(11.5, 500.0)).color(TEXT).w_full().wrap())
+            .child(text(strs.vcam_skeleton_note).font(body(11.0, 450.0)).color(MUTED).w_full().wrap());
+    } else if hud.vcam_error.as_deref() == Some("no_device") {
+        let (setup_running, setup_result) = {
+            let guard = s.vcam_setup.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.running, guard.result.clone())
+        };
+        let load_btn = {
+            let btn = el()
+                .key("vcam-load-btn")
+                .role("button")
+                .label(strs.vcam_load_btn)
+                .focusable(true)
+                .disabled(setup_running)
+                .h(34.0)
+                .px(14.0)
+                .center()
+                .radius(10.0)
+                .motion(motion::SNAPPY)
+                .on_press(|s: &mut State| start_vcam_setup(s))
+                .child(
+                    text(if setup_running { strs.vcam_loading } else { strs.vcam_load_btn })
+                        .font(body(12.5, 700.0))
+                        .color(if setup_running { MUTED } else { INK }),
+                );
+            if setup_running {
+                btn.fill(PANEL).border(1.0, BORDER).opacity(0.75)
+            } else {
+                btn.linear_gradient(0.0, [(0.0, Color { r: 1.0, g: 0.80, b: 0.36, a: 1.0 }), (1.0, ORANGE)])
+                    .border(1.0, rgba(255, 230, 170, 0.45))
+                    .press_fill(ORANGE)
+                    .shadow(0.0, 4.0, rgba(255, 130, 40, 0.22))
+            }
+        };
+        block = block
+            .border(1.0, AMBER.alpha(0.45))
+            .child(
+                row().w_full().center_y().gap(8.0)
+                    .child(vcam_dot(AMBER))
+                    .child(text(strs.vcam_no_device_title).font(body(12.5, 650.0)).color(TEXT)),
+            )
+            .child(text(strs.vcam_no_device_instruction).font(body(11.5, 450.0)).color(MUTED).w_full().wrap())
+            .child(
+                col()
+                    .key("vcam-command")
+                    .w_full()
+                    .padding(8.0)
+                    .radius(8.0)
+                    .fill(PANEL)
+                    .border(1.0, BORDER)
+                    .child(text(i18n::vcam_load_command()).font(mono(9.5, 500.0, 0.2)).color(TEXT).w_full().wrap()),
+            )
+            .child(row().w_full().center_y().child(load_btn));
+        if let Some(result) = setup_result {
+            match result {
+                Ok(()) => {
+                    block = block.child(text(strs.vcam_load_ok).font(body(11.5, 600.0)).color(GREEN).w_full().wrap());
+                }
+                Err(detail) => {
+                    block = block.child(
+                        text(i18n::vcam_load_failed(lang, detail)).font(body(11.5, 600.0)).color(RED).w_full().wrap(),
+                    );
+                }
+            }
+        }
+        block = block.child(
+            col()
+                .key("vcam-permanent")
+                .w_full()
+                .gap(4.0)
+                .child(text(i18n::vcam_permanent_hint(lang)).font(body(10.5, 450.0)).color(FAINT).w_full().wrap())
+                .child(text(kawarimi_core::vcam::PERMANENT_CONFIG).font(mono(9.0, 500.0, 0.2)).color(MUTED).w_full().wrap()),
+        );
+    } else if let Some(err) = hud.vcam_error.as_deref() {
+        block = block
+            .border(1.0, RED.alpha(0.45))
+            .child(
+                row().w_full().center_y().gap(8.0)
+                    .child(vcam_dot(RED))
+                    .child(text(strs.vcam_error_title).font(body(12.5, 650.0)).color(TEXT)),
+            )
+            .child(text(truncate_detail(err, 320)).font(mono(9.5, 500.0, 0.2)).color(RED).w_full().wrap())
+            .child(text(strs.vcam_retry_note).font(body(11.0, 450.0)).color(MUTED).w_full().wrap());
+    } else {
+        block = block.child(
+            row().w_full().center_y().gap(8.0)
+                .child(vcam_dot(FAINT))
+                .child(text(strs.vcam_starting).font(body(12.0, 500.0)).color(MUTED)),
+        );
+    }
+    Some(block)
+}
+
 fn custom_image_block(s: &State) -> Option<El> {
     if s.settings.substitution_kind != SubstitutionKind::Custom {
         return None;
@@ -1264,6 +1424,26 @@ fn settings_modal(s: &State) -> El {
                         ),
                 ),
         )
+        .child(hrule())
+        .child({
+            let mut section = col()
+                .key("settings-vcam-section")
+                .w_full()
+                .gap(10.0)
+                .child(overline(strs.virtual_camera_overline, FAINT))
+                .child(toggle_row(
+                    "settings-sw-vcam",
+                    strs.virtual_camera_title,
+                    strs.virtual_camera_sub,
+                    s.settings.virtual_camera,
+                    strs.virtual_camera_toggle_a11y,
+                    toggle_vcam,
+                ));
+            if let Some(block) = vcam_status_block(s) {
+                section = section.child(block);
+            }
+            section
+        })
         .child(hrule())
         .child(
             row().w_full().center_y().gap(6.0)

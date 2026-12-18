@@ -127,6 +127,22 @@ define_strings!(
     language_title,
     language_sub,
     camera_gesture_overline,
+    // Virtual camera
+    virtual_camera_overline,
+    virtual_camera_title,
+    virtual_camera_sub,
+    virtual_camera_toggle_a11y,
+    virtual_camera_chip,
+    vcam_meeting_hint,
+    vcam_skeleton_note,
+    vcam_no_device_title,
+    vcam_no_device_instruction,
+    vcam_load_btn,
+    vcam_loading,
+    vcam_load_ok,
+    vcam_error_title,
+    vcam_retry_note,
+    vcam_starting,
     autosave_note,
 );
 
@@ -226,6 +242,21 @@ pub const ES: Strings = Strings {
     language_title: "Idioma",
     language_sub: "Idioma de la interfaz",
     camera_gesture_overline: "Cámara y gesto",
+    virtual_camera_overline: "Cámara virtual",
+    virtual_camera_title: "Cámara virtual para reuniones",
+    virtual_camera_sub: "Expone el video procesado como cámara web para Zoom, Meet o Discord.",
+    virtual_camera_toggle_a11y: "Activar cámara virtual",
+    virtual_camera_chip: "CÁMARA VIRTUAL",
+    vcam_meeting_hint: "En tu reunión elegí «Kawarimi Cam» como cámara. Podés minimizar esta ventana.",
+    vcam_skeleton_note: "Lo que se transmite es lo que muestra la vista previa; si el esqueleto de la mano está activado, también se incluye. Desactivalo arriba si no lo querés.",
+    vcam_no_device_title: "No se encontró el dispositivo v4l2loopback.",
+    vcam_no_device_instruction: "Cargá el módulo una vez (te va a pedir tu contraseña):",
+    vcam_load_btn: "Cargar módulo v4l2loopback",
+    vcam_loading: "Pidiendo permisos…",
+    vcam_load_ok: "Módulo cargado. Conectando…",
+    vcam_error_title: "Error de la cámara virtual",
+    vcam_retry_note: "Se reintenta automáticamente.",
+    vcam_starting: "Iniciando cámara virtual…",
     autosave_note: "Los cambios se guardan automáticamente",
 };
 
@@ -325,6 +356,21 @@ pub const EN: Strings = Strings {
     language_title: "Language",
     language_sub: "Interface language preference",
     camera_gesture_overline: "Camera & gesture",
+    virtual_camera_overline: "Virtual camera",
+    virtual_camera_title: "Virtual camera for meetings",
+    virtual_camera_sub: "Exposes the processed video as a webcam for Zoom, Meet or Discord.",
+    virtual_camera_toggle_a11y: "Enable virtual camera",
+    virtual_camera_chip: "VIRTUAL CAM",
+    vcam_meeting_hint: "In your meeting choose “Kawarimi Cam” as the camera. You can minimize this window.",
+    vcam_skeleton_note: "The transmitted video is what the preview shows; if the hand skeleton is enabled, it is included. Turn it off above if you don't want it.",
+    vcam_no_device_title: "The v4l2loopback device was not found.",
+    vcam_no_device_instruction: "Load the module once (you will be asked for your password):",
+    vcam_load_btn: "Load v4l2loopback module",
+    vcam_loading: "Requesting permissions…",
+    vcam_load_ok: "Module loaded. Connecting…",
+    vcam_error_title: "Virtual camera error",
+    vcam_retry_note: "Retrying automatically.",
+    vcam_starting: "Starting virtual camera…",
     autosave_note: "Changes are saved automatically",
 };
 
@@ -493,6 +539,34 @@ pub fn custom_image_dialog_failed(lang: Language, detail: impl std::fmt::Display
     }
 }
 
+pub fn vcam_streaming(lang: Language, device: &str) -> String {
+    match lang {
+        Language::Es => format!("Transmitiendo en {device}"),
+        Language::En => format!("Streaming on {device}"),
+    }
+}
+
+pub fn vcam_load_failed(lang: Language, detail: impl std::fmt::Display) -> String {
+    match lang {
+        Language::Es => format!("No se pudo cargar el módulo: {detail}"),
+        Language::En => format!("Could not load the module: {detail}"),
+    }
+}
+
+/// Shell command shown to the user for the manual one-time module load (`sudo …`).
+pub fn vcam_load_command() -> String {
+    format!("sudo {}", kawarimi_core::vcam::modprobe_shell_command())
+}
+
+/// Hint pointing at the persistent modprobe.d file (the path comes from core).
+pub fn vcam_permanent_hint(lang: Language) -> String {
+    let path = kawarimi_core::vcam::permanent_config_path();
+    match lang {
+        Language::Es => format!("Para conservarlo después de reiniciar, agregá esta línea a {path}:"),
+        Language::En => format!("To keep it after reboot, add this line to {path}:"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +658,10 @@ mod tests {
                 save_failed(lang, "/tmp/settings.json", "denied"),
                 custom_image_load_failed(lang, "bad image"),
                 custom_image_dialog_failed(lang, "denied"),
+                vcam_streaming(lang, "/dev/video10"),
+                vcam_load_failed(lang, "denied"),
+                vcam_permanent_hint(lang),
+                vcam_load_command(),
             ] {
                 assert!(!text.trim().is_empty(), "{lang:?} produced an empty string");
             }
@@ -628,5 +706,27 @@ mod tests {
         let es_dialog = custom_image_dialog_failed(Language::Es, "busy");
         assert!(es_dialog.contains("busy"), "{es_dialog}");
         assert_ne!(es_dialog, custom_image_dialog_failed(Language::En, "busy"));
+
+        let es_streaming = vcam_streaming(Language::Es, "/dev/video10");
+        assert!(es_streaming.contains("/dev/video10"), "{es_streaming}");
+        assert!(es_streaming.starts_with("Transmitiendo en "), "{es_streaming}");
+        assert_ne!(es_streaming, vcam_streaming(Language::En, "/dev/video10"));
+
+        let es_load_failed = vcam_load_failed(Language::Es, "permission denied");
+        assert!(es_load_failed.contains("permission denied"), "{es_load_failed}");
+        assert!(es_load_failed.starts_with("No se pudo cargar el módulo: "), "{es_load_failed}");
+        assert_ne!(es_load_failed, vcam_load_failed(Language::En, "permission denied"));
+
+        for lang in Language::ALL {
+            let hint = vcam_permanent_hint(lang);
+            assert!(hint.contains("/etc/modprobe.d/kawarimi-vcam.conf"), "{hint}");
+        }
+        let cmd = vcam_load_command();
+        assert!(cmd.starts_with("sudo modprobe v4l2loopback "), "{cmd}");
+        assert!(cmd.contains("video_nr=10"), "{cmd}");
+        assert!(cmd.contains("card_label=\"Kawarimi Cam\""), "{cmd}");
+        assert!(cmd.contains("exclusive_caps=1"), "{cmd}");
+        assert_eq!(ES.virtual_camera_chip, "CÁMARA VIRTUAL");
+        assert_eq!(EN.virtual_camera_chip, "VIRTUAL CAM");
     }
 }

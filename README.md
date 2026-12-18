@@ -55,8 +55,9 @@ La barra lateral ofrece los mismos controles y además un selector de sensibilid
 (Fácil / Normal / Estricta). El botón Ajustes abre un menú de preferencias (con desplazamiento si el
 contenido no cabe en la ventana) para el objeto de sustitución (Tronco / Barril / Caja / Roca /
 Muñeco de entrenamiento / Imagen personalizada), el idioma de la interfaz (Español / English), el
-espejo, el esqueleto de la mano y la sensibilidad del sello; los cambios se guardan automáticamente
-en `$XDG_CONFIG_HOME/kawarimi-cam/settings.json` (o `~/.config/kawarimi-cam/settings.json`).
+espejo, el esqueleto de la mano, la sensibilidad del sello y la cámara virtual para reuniones; los
+cambios se guardan automáticamente en `$XDG_CONFIG_HOME/kawarimi-cam/settings.json` (o
+`~/.config/kawarimi-cam/settings.json`).
 
 La sexta opción, **Imagen personalizada**, permite elegir una imagen PNG o JPG desde el menú de
 ajustes con el selector nativo del sistema. La imagen se ajusta a un lienzo de 384×384 conservando
@@ -64,6 +65,68 @@ su proporción y se usa como objeto de sustitución; su ruta absoluta se guarda 
 bajo la clave `"custom_image"` (junto con `"substitution_kind": "custom"`). La vista previa de la
 tarjeta y el botón «Quitar imagen» se actualizan al instante; si el archivo falta o no es una
 imagen válida se muestra el error en el menú y el efecto recurre al tronco como respaldo.
+
+## Cámara virtual para reuniones
+
+Kawarimi Cam puede exponer el video procesado como una cámara web virtual para Zoom, Google Meet,
+Discord u otras aplicaciones de videollamada. Lo que ven los participantes remotos es el mismo feed
+que se muestra en el escenario (con el efecto de sustitución o de clones cuando se activa con los
+gestos de siempre); los efectos se disparan con las poses como de costumbre.
+
+- **Orientación**: los participantes remotos reciben la imagen sin espejar. La vista previa local
+  conserva el espejo de selfie si la opción «Espejar cámara» está activada.
+- **Esqueleto de la mano**: si «Esqueleto de la mano» está activado, la superposición también se
+  transmite. Desactívalo en Ajustes → Cámara y gesto si no quieres que aparezca en la reunión.
+- **Requisitos**: `ffmpeg` instalado y disponible en `PATH`, y el módulo de kernel
+  `v4l2loopback`. La aplicación debe permanecer abierta mientras dura la llamada; la ventana se
+  puede minimizar.
+
+### Activación
+
+1. Abre **Ajustes → Cámara virtual** y activa el interruptor «Cámara virtual para reuniones». La
+   preferencia se guarda en `settings.json` bajo la clave `"virtual_camera": true|false` (falso
+   por defecto; los archivos antiguos sin la clave siguen siendo válidos).
+2. La primera vez, carga el módulo `v4l2loopback` (ver abajo).
+3. En Zoom, Meet o Discord elige **«Kawarimi Cam»** como cámara.
+
+El estado se muestra en vivo en Ajustes y, cuando la transmisión está activa, aparece una insignia
+verde «CÁMARA VIRTUAL» en la barra superior del escenario.
+
+### Carga única de `v4l2loopback`
+
+En la sección Cámara virtual, cuando no se encuentra el dispositivo, aparece el botón **«Cargar
+módulo v4l2loopback»**: ejecuta `pkexec` para pedir tu contraseña mediante el agente de polkit y
+carga el módulo con los parámetros correctos. También se puede hacer manualmente en una terminal:
+
+```bash
+sudo modprobe v4l2loopback video_nr=10 card_label="Kawarimi Cam" exclusive_caps=1
+```
+
+Para que el dispositivo siga existiendo después de reiniciar, crea el archivo
+`/etc/modprobe.d/kawarimi-vcam.conf` con esta línea:
+
+```
+options v4l2loopback video_nr=10 card_label="Kawarimi Cam" exclusive_caps=1
+```
+
+La aplicación busca automáticamente el dispositivo de salida por su nombre de tarjeta
+(`Kawarimi Cam`). Para forzar una ruta concreta (por ejemplo, durante pruebas) se puede definir
+`KAWARIMI_VCAM_DEVICE=/dev/video10`.
+
+### Diagnóstico
+
+- **«No se encontró el dispositivo v4l2loopback»** (`no_device`): el módulo aún no está cargado o
+  el dispositivo no existe. Usa el botón de carga o el comando manual; si el módulo ya estaba
+  cargado con otros parámetros, descárgalo antes (`sudo modprobe -r v4l2loopback`) o elige otro
+  `video_nr`.
+- **«Error de la cámara virtual»**: `ffmpeg` falló al abrir, escribir o cerrar el dispositivo. El
+  detalle (por ejemplo, `failed to spawn ffmpeg`, `ffmpeg exited (…status…)` o `ffmpeg write
+  failed`) se muestra en el menú. Causas típicas: `ffmpeg` no instalado, dispositivo ocupado por
+  otro proceso, permisos insuficientes sobre `/dev/videoN` (pertenencia al grupo `video`) o formato
+  no admitido por el dispositivo. La aplicación reintenta automáticamente cada segundo mientras la
+  opción esté activada; al desactivarla se detiene `ffmpeg`.
+- Si una aplicación de reunión no ve la cámara recién creada, reiníciala para que vuelva a
+  enumerar los dispositivos.
 
 ## Cómo funciona el efecto
 
@@ -219,12 +282,13 @@ kawarimi-cam/
     │   ├── src/demo.rs            procedural room + ninja + demo hand
     │   ├── src/demo_runtime.rs    animated --demo feed
     │   ├── src/engine.rs          per-frame pipeline (hands → matte → seal → effect)
+    │   ├── src/vcam.rs            virtual camera service (ffmpeg → v4l2loopback)
     │   └── examples/              hand_probe, cam_probe, scene_probe, dump_sprites
     └── kawarimi-app/              Rune desktop app
         ├── src/main.rs            CLI, app wiring, --analyze, --probe-image
         ├── src/state.rs           UI state, HUD snapshot, lock-free controls
         ├── src/custom_image.rs    PNG/JPG upload loader → fitted 384×384 sprite
-        ├── src/settings.rs        persisted preferences (JSON, incl. custom_image)
+        ├── src/settings.rs        persisted preferences (JSON, incl. custom_image, virtual_camera)
         ├── src/i18n.rs            Spanish / English UI strings
         ├── src/scenes.rs          headless scene frames + HUD
         ├── src/worker.rs          camera/demo worker → NativeSurface + HUD

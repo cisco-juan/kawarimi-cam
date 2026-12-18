@@ -25,7 +25,7 @@ use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, NativeSurface, Pixels, Tx, WindowOptions};
 
 use crate::settings::Settings;
-use crate::state::{Controls, Hud, SceneKind, State};
+use crate::state::{Controls, Hud, SceneKind, State, VcamSetup};
 use crate::worker::WorkerConfig;
 
 const HELP: &str = "\
@@ -52,7 +52,7 @@ TECLAS (ventana):
     R                      Recaptura la placa de fondo (cuenta atrás de 3 s)
     H                      Muestra u oculta la superposición del esqueleto de la mano
     M                      Activa o desactiva el espejo de la cámara
-    ,                      Abre o cierra el menú de ajustes
+    ,                      Abre o cierra el menú de ajustes (incluye Cámara virtual para reuniones)
     Esc                    Abre o cierra el menú de ajustes
 
 OPCIONES SIN INTERFAZ DE RUNE (compilaciones de depuración):
@@ -226,6 +226,7 @@ fn main() {
         custom_error,
         plate_thumb: Pixels::new(),
         plate_thumb_serial: 0,
+        vcam_setup: Arc::new(std::sync::Mutex::new(VcamSetup::default())),
         scene: None,
         demo_mode: demo,
         camera_index,

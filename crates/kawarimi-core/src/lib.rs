@@ -15,3 +15,4 @@ pub mod demo;
 pub mod engine;
 pub mod demo_runtime;
 pub mod matte;
+pub mod vcam;

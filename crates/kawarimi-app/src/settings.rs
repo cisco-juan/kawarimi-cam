@@ -1,5 +1,5 @@
-//! Persisted app preferences: substitution object, UI language, mirror, hand skeleton and
-//! seal sensitivity. Stored as JSON in the user's config directory
+//! Persisted app preferences: substitution object, UI language, mirror, hand skeleton,
+//! seal sensitivity and virtual-camera output. Stored as JSON in the user's config directory
 //! (`$XDG_CONFIG_HOME/kawarimi-cam/settings.json` or `~/.config/kawarimi-cam/settings.json`).
 //!
 //! Loading is forgiving: a missing, unreadable or corrupt file (or unknown field values) falls
@@ -59,6 +59,8 @@ pub struct Settings {
     pub sensitivity: Sensitivity,
     /// Absolute path to the user's uploaded custom substitution image, if any.
     pub custom_image: Option<String>,
+    /// Expose the processed feed to meeting apps as a virtual webcam (off by default).
+    pub virtual_camera: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +72,7 @@ impl Default for Settings {
             show_skeleton: true,
             sensitivity: Sensitivity::Normal,
             custom_image: None,
+            virtual_camera: false,
         }
     }
 }
@@ -133,6 +136,8 @@ struct SettingsFile {
     sensitivity: String,
     #[serde(default, deserialize_with = "deserialize_custom_image")]
     custom_image: Option<String>,
+    #[serde(default)]
+    virtual_camera: bool,
 }
 
 /// Accept a non-empty string path; missing, null or unexpected value types degrade to `None`
@@ -222,6 +227,7 @@ impl Settings {
             show_skeleton: self.show_skeleton,
             sensitivity: sensitivity_slug(self.sensitivity).to_string(),
             custom_image: self.custom_image.clone(),
+            virtual_camera: self.virtual_camera,
         };
         serde_json::to_string_pretty(&file).unwrap_or_default()
     }
@@ -234,6 +240,7 @@ impl Settings {
             show_skeleton: file.show_skeleton,
             sensitivity: sensitivity_from_slug(&file.sensitivity),
             custom_image: file.custom_image,
+            virtual_camera: file.virtual_camera,
         }
     }
 }
@@ -267,6 +274,7 @@ mod tests {
         assert!(s.show_skeleton);
         assert_eq!(s.sensitivity, Sensitivity::Normal);
         assert_eq!(s.custom_image, None);
+        assert!(!s.virtual_camera);
     }
 
     #[test]
@@ -280,6 +288,7 @@ mod tests {
             show_skeleton: false,
             sensitivity: Sensitivity::Strict,
             custom_image: Some("/tmp/opencode/custom_test.png".into()),
+            virtual_camera: true,
         };
         saved.save_to(&path).expect("save settings");
         assert!(path.exists(), "settings file should be created");
@@ -295,9 +304,38 @@ mod tests {
             "\"show_skeleton\": false",
             "\"sensitivity\": \"strict\"",
             "\"custom_image\": \"/tmp/opencode/custom_test.png\"",
+            "\"virtual_camera\": true",
         ] {
             assert!(json.contains(needle), "missing {needle} in {json}");
         }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn virtual_camera_defaults_false_and_roundtrips() {
+        assert!(!Settings::default().virtual_camera);
+        let path = temp_path("vcam");
+        cleanup(&path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        fs::write(&path, r#"{"mirror": true}"#).unwrap();
+        assert!(!Settings::load_from(&path).virtual_camera, "missing key means off");
+
+        fs::write(&path, r#"{"virtual_camera": true, "unknown_key": 5}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert!(loaded.virtual_camera);
+        assert!(loaded.mirror, "other defaults stay intact");
+        assert_eq!(loaded.language, Language::Es);
+
+        let saved = Settings { virtual_camera: true, ..Settings::default() };
+        saved.save_to(&path).expect("save settings");
+        assert!(saved.to_json().contains("\"virtual_camera\": true"));
+        assert_eq!(Settings::load_from(&path), saved);
+
+        let off = Settings { virtual_camera: false, ..Settings::default() };
+        off.save_to(&path).expect("save settings");
+        assert!(off.to_json().contains("\"virtual_camera\": false"));
+        assert!(!Settings::load_from(&path).virtual_camera);
         cleanup(&path);
     }
 
@@ -373,6 +411,7 @@ mod tests {
         assert!(!loaded.mirror);
         assert!(loaded.show_skeleton);
         assert_eq!(loaded.sensitivity, Sensitivity::Normal);
+        assert!(!loaded.virtual_camera);
 
         fs::write(&path, r#"{"substitution_kind": "rock", "sensitivity": "easy"}"#).unwrap();
         let loaded = Settings::load_from(&path);
