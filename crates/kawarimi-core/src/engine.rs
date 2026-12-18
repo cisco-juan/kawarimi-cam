@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 use crate::background::{complete_plate, BackgroundModel};
 use crate::effect::{Compositor, ComposeInput, KawarimiEffect};
 use crate::frame::{Mask, RgbFrame};
-use crate::gesture::{SealConfig, SealTracker, SealUpdate};
+use crate::gesture::{seal_features, CloneSealTracker, CloneSealUpdate, SealConfig, SealTracker, SealUpdate};
 use crate::hand::Hand;
 use crate::matte::{MatteResult, MatteService};
 use crate::models::{HandLandmarker, Segmenter};
-use crate::sprites::SubstitutionKind;
+use crate::sprites::{SubstitutionKind, SubstitutionSprite};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sensitivity {
@@ -66,6 +66,8 @@ pub struct ProcessOptions {
     pub sensitivity: Sensitivity,
     pub substitution_kind: SubstitutionKind,
     pub max_hands: usize,
+    /// Fitted 384x384 RGBA8 bytes for the custom substitution sprite (`None` clears it).
+    pub custom_sprite: Option<Arc<Vec<u8>>>,
 }
 
 impl Default for ProcessOptions {
@@ -76,6 +78,7 @@ impl Default for ProcessOptions {
             sensitivity: Sensitivity::Normal,
             substitution_kind: SubstitutionKind::Log,
             max_hands: 2,
+            custom_sprite: None,
         }
     }
 }
@@ -86,7 +89,11 @@ pub struct ProcessOutput {
     pub frame: RgbFrame,
     pub hands_seen: usize,
     pub seal: SealUpdate,
+    /// Current two-hand clone-seal tracker output (for the HUD).
+    pub clone_seal: CloneSealUpdate,
     pub effect_active: bool,
+    /// True while the active effect is the shadow-clones timeline.
+    pub effect_clones: bool,
     pub effect_t: f32,
     pub plate_locked: bool,
     pub plate_clean: bool,
@@ -98,8 +105,10 @@ pub struct ProcessOutput {
     /// Time of the newest matte completed on this frame (0 if the matte thread did not finish a
     /// new one during this frame).
     pub seg_ms: f32,
-    /// Effects that fired on this frame (for UI flourishes).
+    /// Effects that fired on this frame (for UI flourishes), substitution or clones.
     pub triggered: bool,
+    /// True when the shadow-clones effect fired on this frame.
+    pub triggered_clones: bool,
 }
 
 pub struct JutsuEngine {
@@ -107,6 +116,7 @@ pub struct JutsuEngine {
     matte: MatteService,
     background: BackgroundModel,
     tracker: SealTracker,
+    clone_tracker: CloneSealTracker,
     effect: KawarimiEffect,
     compositor: Compositor,
     mask: Option<MatteResult>,
@@ -114,6 +124,8 @@ pub struct JutsuEngine {
     fx_plate: Option<RgbFrame>,
     fx_seed: u32,
     manual_trigger: bool,
+    manual_clone_trigger: bool,
+    applied_custom: Option<Arc<Vec<u8>>>,
     sensitivity: Sensitivity,
     last_hands_ms: f32,
     last_mask_seq_seen: u64,
@@ -124,11 +136,13 @@ impl JutsuEngine {
         let hands = HandLandmarker::new(hand_threads)?;
         let segmenter = Segmenter::new(seg_threads)?;
         let matte = MatteService::new(segmenter);
+        let seal_cfg = Sensitivity::Normal.seal_config();
         Ok(Self {
             hands,
             matte,
             background: BackgroundModel::new(width, height),
-            tracker: SealTracker::default(),
+            tracker: SealTracker::new(seal_cfg),
+            clone_tracker: CloneSealTracker::new(seal_cfg),
             effect: KawarimiEffect::new(),
             compositor: Compositor::new(),
             mask: None,
@@ -136,6 +150,8 @@ impl JutsuEngine {
             fx_plate: None,
             fx_seed: 0x9e37_79b9,
             manual_trigger: false,
+            manual_clone_trigger: false,
+            applied_custom: None,
             sensitivity: Sensitivity::Normal,
             last_hands_ms: 0.0,
             last_mask_seq_seen: 0,
@@ -170,6 +186,27 @@ impl JutsuEngine {
         self.manual_trigger = true;
     }
 
+    /// Fire the shadow-clones effect now (manual trigger; consumed on the next frame if the
+    /// effect is not already active).
+    pub fn request_clone_trigger(&mut self) {
+        self.manual_clone_trigger = true;
+    }
+
+    /// Rebuild the compositor's custom sprite only when the uploaded buffer pointer changes.
+    fn apply_custom_sprite(&mut self, upload: Option<&Arc<Vec<u8>>>) {
+        let unchanged = match (&self.applied_custom, upload) {
+            (None, None) => true,
+            (Some(applied), Some(new)) => Arc::ptr_eq(applied, new),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        let sprite = upload.and_then(|bytes| SubstitutionSprite::from_canvas_rgba(384, 384, bytes.as_slice()));
+        self.compositor.set_custom_sprite(sprite);
+        self.applied_custom = upload.cloned();
+    }
+
     /// Block (bounded) until the matte thread delivers a matte for `frame_seq`.
     fn wait_fresh_matte(&mut self, frame_seq: u64, timeout: Duration) {
         if let Some(fresh) = self.matte.wait_for(frame_seq, timeout) {
@@ -183,11 +220,14 @@ impl JutsuEngine {
     pub fn process(&mut self, frame: RgbFrame, dt: f32, opts: &ProcessOptions) -> ProcessOutput {
         if opts.sensitivity != self.sensitivity {
             self.sensitivity = opts.sensitivity;
-            self.tracker.cfg = opts.sensitivity.seal_config();
+            let cfg = opts.sensitivity.seal_config();
+            self.tracker.cfg = cfg;
+            self.clone_tracker.cfg = cfg;
         }
         if opts.substitution_kind != self.effect.kind {
             self.effect.set_kind(opts.substitution_kind);
         }
+        self.apply_custom_sprite(opts.custom_sprite.as_ref());
 
         // 0. Hand the frame to the matte thread (latest-wins); collect any newly finished matte.
         self.frame_seq += 1;
@@ -207,16 +247,22 @@ impl JutsuEngine {
         let hands: Vec<Hand> = self.hands.detect(&frame, opts.max_hands.max(1)).unwrap_or_default();
         self.last_hands_ms = t_hands.elapsed().as_secs_f32() * 1000.0;
 
-        // 2. Seal tracker.
+        // 2. Seal trackers. The two-hand clone seal runs first; while it is in play the
+        //    single-hand substitution tracker decays with an empty input so each hand of the
+        //    crossed pair cannot fire a substitution on its own (keep `per_hand` for the
+        //    skeleton overlay).
         let aspect = frame.width as f32 / frame.height.max(1) as f32;
-        let seal = self.tracker.update(&hands, aspect, dt);
-        let mut triggered = seal.triggered;
-        if self.manual_trigger {
-            self.manual_trigger = false;
-            if !self.effect.active {
-                triggered = true;
-            }
-        }
+        let clone_seal = self.clone_tracker.update(&hands, aspect, dt);
+        let clone_gate = self.clone_tracker.cfg.gate;
+        let seal = if clone_seal_in_play(&clone_seal, clone_gate) {
+            let mut s = self.tracker.update(&[], aspect, dt);
+            s.per_hand = hands.iter().map(|h| seal_features(h, aspect).score).collect();
+            s
+        } else {
+            self.tracker.update(&hands, aspect, dt)
+        };
+        let manual_sub = std::mem::take(&mut self.manual_trigger);
+        let manual_clone = std::mem::take(&mut self.manual_clone_trigger);
 
         // 3. Background plate capture, using the freshest matte we have.
         if let Some(m) = &self.mask {
@@ -225,28 +271,49 @@ impl JutsuEngine {
 
         // 4. Fire the effect. The matte thread runs continuously (~8 Hz), so the latest matte
         //    already reflects the held seal pose; only at cold start (no matte yet) do we wait
-        //    briefly for the first one so the substitution never starts maskless.
-        if triggered && !self.effect.active {
-            if self.mask.is_none() {
-                self.wait_fresh_matte(seq, Duration::from_millis(450));
-            }
-            let current_mask: Option<Arc<Mask>> = self.mask.as_ref().map(|m| m.mask.clone());
-            let plate = if let Some(p) = self.background.plate() {
-                p.frame()
-            } else if let Some(mask) = &current_mask {
-                // No clean plate yet: use everything collected so far plus this frame's
-                // background pixels, and reconstruct the person area by inpainting from the
-                // surrounding room.
-                self.background.plate_from_history_with(Some((&frame, mask))).frame()
-            } else {
-                RgbFrame::filled(frame.width, frame.height, [20, 24, 34])
-            };
-            self.fx_plate = Some(plate);
-            self.fx_seed = self.fx_seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            if let Some(mask) = &current_mask {
-                self.effect.trigger_for_mask(mask, self.fx_seed);
-            } else {
-                self.effect.trigger([0.5, 0.92], 0.55, self.fx_seed);
+        //    briefly for the first one so the effect never starts maskless. Clone triggers take
+        //    precedence over a single-hand seal on the same frame.
+        let mut triggered = false;
+        let mut triggered_clones = false;
+        if !self.effect.active {
+            let clone_fire = clone_seal.triggered || manual_clone;
+            let sub_fire = seal.triggered || manual_sub;
+            if clone_fire || sub_fire {
+                if self.mask.is_none() {
+                    self.wait_fresh_matte(seq, Duration::from_millis(450));
+                }
+                let current_mask: Option<Arc<Mask>> = self.mask.as_ref().map(|m| m.mask.clone());
+                let plate = if let Some(p) = self.background.plate() {
+                    p.frame()
+                } else if let Some(mask) = &current_mask {
+                    // No clean plate yet: use everything collected so far plus this frame's
+                    // background pixels, and reconstruct the person area by inpainting from
+                    // the surrounding room.
+                    self.background.plate_from_history_with(Some((&frame, mask))).frame()
+                } else {
+                    RgbFrame::filled(frame.width, frame.height, [20, 24, 34])
+                };
+                self.fx_plate = Some(plate);
+                self.fx_seed = self.fx_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if clone_fire {
+                    if let Some(mask) = &current_mask {
+                        self.effect.trigger_clones(mask, self.fx_seed);
+                    } else {
+                        // No matte even after waiting: an empty mask still triggers the clone
+                        // effect with its centred fallback anchor.
+                        let fallback = Mask::new(frame.width, frame.height);
+                        self.effect.trigger_clones(&fallback, self.fx_seed);
+                    }
+                    triggered = true;
+                    triggered_clones = true;
+                } else {
+                    if let Some(mask) = &current_mask {
+                        self.effect.trigger_for_mask(mask, self.fx_seed);
+                    } else {
+                        self.effect.trigger([0.5, 0.92], 0.55, self.fx_seed);
+                    }
+                    triggered = true;
+                }
             }
         }
 
@@ -264,7 +331,15 @@ impl JutsuEngine {
         {
             let plate = if self.effect.active { self.fx_plate.as_ref() } else { None };
             let mask_ref = self.mask.as_ref().map(|m| m.mask.as_ref());
-            let input = ComposeInput { frame: &frame, mask: mask_ref, hands: &hands, seal: Some(&seal), plate, fx: &self.effect };
+            let input = ComposeInput {
+                frame: &frame,
+                mask: mask_ref,
+                hands: &hands,
+                seal: Some(&seal),
+                clone_seal: Some(&clone_seal),
+                plate,
+                fx: &self.effect,
+            };
             self.compositor.compose(&input, &mut out);
         }
         if opts.mirror {
@@ -276,12 +351,15 @@ impl JutsuEngine {
             None => (false, false, self.background.collected_coverage()),
         };
         let coverage = self.mask.as_ref().map(|m| m.mask.coverage(0.45)).unwrap_or(0.0);
+        let effect_clones = self.effect.active && self.effect.is_clones();
 
         ProcessOutput {
             frame: out,
             hands_seen: hands.len(),
             seal,
+            clone_seal,
             effect_active: self.effect.active,
+            effect_clones,
             effect_t: self.effect.t,
             plate_locked,
             plate_clean,
@@ -291,6 +369,7 @@ impl JutsuEngine {
             hands_ms: self.last_hands_ms,
             seg_ms,
             triggered,
+            triggered_clones,
         }
     }
 
@@ -308,6 +387,13 @@ impl JutsuEngine {
     }
 }
 
+/// True when the two-hand clone seal is in play and the single-hand seal must yield. Both
+/// hands of a crossed pair individually look like the one-hand two-finger seal, so yield once
+/// the clone score starts approaching the gate (or is already sealing/latched).
+pub(crate) fn clone_seal_in_play(clone: &CloneSealUpdate, gate: f32) -> bool {
+    clone.sealing || clone.raw_score >= 0.5 * gate
+}
+
 /// Render a single still image through the effect for `--probe-image` (testing/demo tool):
 /// segment the person, treat the visible background as the plate (inpainting the person area),
 /// trigger the substitution and return the composed frame at `t` seconds.
@@ -321,7 +407,71 @@ pub fn probe_image_effect(engine: &mut JutsuEngine, frame: &RgbFrame, t: f32, se
     let plate_frame = plate.frame();
     let mut out = RgbFrame::new(frame.width, frame.height);
     let hands = engine.detect_hands(frame, 2);
-    let input = ComposeInput { frame, mask: Some(&mask), hands: &hands, seal: None, plate: Some(&plate_frame), fx: &fx };
+    let input = ComposeInput { frame, mask: Some(&mask), hands: &hands, seal: None, clone_seal: None, plate: Some(&plate_frame), fx: &fx };
     engine.compositor.compose(&input, &mut out);
     Ok((out, (*mask).clone(), anchor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::demo_hand;
+    use crate::gesture::SealConfig;
+    use crate::hand::{Hand, Landmark, NUM_LANDMARKS};
+
+    fn rotate_hand_about_bundle_mid(base: &Hand, aspect: f32, rot_deg: f32) -> Hand {
+        let mut src = [[0.0f32; 2]; NUM_LANDMARKS];
+        for (i, slot) in src.iter_mut().enumerate() {
+            *slot = base.point(i, aspect);
+        }
+        let mcp = [(src[5][0] + src[9][0]) * 0.5, (src[5][1] + src[9][1]) * 0.5];
+        let tip = [(src[8][0] + src[12][0]) * 0.5, (src[8][1] + src[12][1]) * 0.5];
+        let mid = [(mcp[0] + tip[0]) * 0.5, (mcp[1] + tip[1]) * 0.5];
+        let (s, c) = rot_deg.to_radians().sin_cos();
+        let mut out = base.clone();
+        for i in 0..NUM_LANDMARKS {
+            let dx = src[i][0] - mid[0];
+            let dy = src[i][1] - mid[1];
+            out.landmarks[i] = Landmark {
+                x: (mid[0] + c * dx - s * dy) / aspect,
+                y: mid[1] + s * dx + c * dy,
+                z: 0.0,
+            };
+        }
+        out
+    }
+
+    #[test]
+    fn clone_seal_in_play_suppresses_single_hand_only_for_crossed_pair() {
+        let aspect = 640.0 / 480.0;
+        let cfg = SealConfig::default();
+        let dt = 1.0 / 30.0;
+
+        // One sealing hand never scores as a clone seal, so the single-hand seal is untouched.
+        let mut single_tracker = CloneSealTracker::new(cfg);
+        let single = single_tracker.update(&[demo_hand(true)], aspect, dt);
+        assert_eq!(single.raw_score, 0.0);
+        assert!(!single.sealing);
+        assert!(!clone_seal_in_play(&single, cfg.gate));
+
+        // Two crossed seal hands are in play as soon as the clone score builds.
+        let base = demo_hand(true);
+        let a = rotate_hand_about_bundle_mid(&base, aspect, 80.0);
+        let b = rotate_hand_about_bundle_mid(&base, aspect, -10.0);
+        let mut crossed_tracker = CloneSealTracker::new(cfg);
+        let mut crossed = CloneSealUpdate::default();
+        for _ in 0..30 {
+            crossed = crossed_tracker.update(&[a.clone(), b.clone()], aspect, dt);
+            assert!(clone_seal_in_play(&crossed, cfg.gate), "crossed seal in play: {crossed:?}");
+        }
+        assert!(crossed.triggered || crossed_tracker.is_latched(), "crossed hold triggers: {crossed:?}");
+
+        // Half-gate threshold: near the gate suppresses even before `sealing`; low noise does not.
+        let near = CloneSealUpdate { raw_score: 0.5 * cfg.gate + 0.01, ..Default::default() };
+        assert!(clone_seal_in_play(&near, cfg.gate));
+        let low = CloneSealUpdate { raw_score: 0.5 * cfg.gate - 0.05, ..Default::default() };
+        assert!(!clone_seal_in_play(&low, cfg.gate));
+        assert!(clone_seal_in_play(&CloneSealUpdate { sealing: true, ..Default::default() }, cfg.gate));
+        assert!(!clone_seal_in_play(&CloneSealUpdate::default(), cfg.gate));
+    }
 }

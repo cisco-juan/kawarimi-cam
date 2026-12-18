@@ -23,7 +23,7 @@ fn main() {
     let (frame, mask) = kit.frame(Some(&hand_open));
     let seal0 = SealUpdate { score: 0.04, raw_score: 0.02, progress: 0.0, sealing: false, triggered: false, hand: None, per_hand: vec![0.02] };
     let fx = KawarimiEffect::new();
-    let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand_open], seal: Some(&seal0), plate: Some(&kit.plate), fx: &fx };
+    let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand_open], seal: Some(&seal0), clone_seal: None, plate: Some(&kit.plate), fx: &fx };
     comp.compose(&input, &mut out);
     save(&out, &format!("{dir}/probe_live.png"));
 
@@ -33,7 +33,7 @@ fn main() {
     let f = seal_features(&hand_seal, 640.0 / 480.0);
     println!("seal features: {:?}", f);
     let seal = SealUpdate { score: f.score, raw_score: f.score, progress: 0.68, sealing: true, triggered: false, hand: Some(0), per_hand: vec![f.score] };
-    let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand_seal.clone()], seal: Some(&seal), plate: Some(&kit.plate), fx: &fx };
+    let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand_seal.clone()], seal: Some(&seal), clone_seal: None, plate: Some(&kit.plate), fx: &fx };
     comp.compose(&input, &mut out);
     save(&out, &format!("{dir}/probe_seal.png"));
 
@@ -42,13 +42,13 @@ fn main() {
     let mut fx = KawarimiEffect::new();
     fx.trigger_for_mask(&mask, 42);
     fx.t = 0.55;
-    let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[], seal: None, plate: Some(&kit.plate), fx: &fx };
+    let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: Some(&kit.plate), fx: &fx };
     comp.compose(&input, &mut out);
     save(&out, &format!("{dir}/probe_kawarimi.png"));
     // Also at t=0.06 (flash/burst) and t=0.20.
     for (name, t) in [("burst", 0.07f32), ("pop", 0.2f32), ("fade", 2.18f32)] {
         fx.t = t;
-        let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[], seal: None, plate: Some(&kit.plate), fx: &fx };
+        let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: Some(&kit.plate), fx: &fx };
         comp.compose(&input, &mut out);
         save(&out, &format!("{dir}/probe_{name}.png"));
     }

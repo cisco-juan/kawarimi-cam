@@ -1,18 +1,23 @@
 //! Deterministic demo frames + HUD values for the headless Rune scenes (`live`, `seal`,
-//! `kawarimi`, `setup`) and the plate thumbnail helper.
+//! `kawarimi`, `setup`, `clones`) and the plate thumbnail helper.
 
 use kawarimi_core::demo::{demo_hand, DemoKit, DEMO_H, DEMO_W};
 use kawarimi_core::effect::{Compositor, ComposeInput, KawarimiEffect};
 use kawarimi_core::frame::RgbFrame;
 use kawarimi_core::gesture::{seal_features, SealUpdate};
-use kawarimi_core::sprites::SubstitutionKind;
+use kawarimi_core::sprites::{SubstitutionKind, SubstitutionSprite};
 
 use crate::state::{Hud, SceneKind};
 
 /// Compose the demo frame for `kind` (640x480) using the real compositor.
-pub fn demo_scene_frame(kind: SceneKind, substitution: SubstitutionKind) -> RgbFrame {
+pub fn demo_scene_frame(kind: SceneKind, substitution: SubstitutionKind, custom_fitted: Option<&[u8]>) -> RgbFrame {
     let kit = DemoKit::new();
     let mut comp = Compositor::new();
+    if let Some(bytes) = custom_fitted {
+        if let Some(sprite) = SubstitutionSprite::from_canvas_rgba(384, 384, bytes) {
+            comp.set_custom_sprite(Some(sprite));
+        }
+    }
     let mut out = RgbFrame::new(DEMO_W, DEMO_H);
     let fx_idle = KawarimiEffect::new();
     match kind {
@@ -20,7 +25,7 @@ pub fn demo_scene_frame(kind: SceneKind, substitution: SubstitutionKind) -> RgbF
             let hand = demo_hand(false);
             let (frame, mask) = kit.frame(Some(&hand));
             let seal = SealUpdate { score: 0.03, raw_score: 0.01, progress: 0.0, sealing: false, triggered: false, hand: None, per_hand: vec![0.01] };
-            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand], seal: Some(&seal), plate: Some(&kit.plate), fx: &fx_idle };
+            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand], seal: Some(&seal), clone_seal: None, plate: Some(&kit.plate), fx: &fx_idle };
             comp.compose(&input, &mut out);
             out
         }
@@ -29,7 +34,7 @@ pub fn demo_scene_frame(kind: SceneKind, substitution: SubstitutionKind) -> RgbF
             let (frame, mask) = kit.frame(Some(&hand));
             let f = seal_features(&hand, DEMO_W as f32 / DEMO_H as f32);
             let seal = SealUpdate { score: f.score, raw_score: f.score, progress: 0.68, sealing: true, triggered: false, hand: Some(0), per_hand: vec![f.score] };
-            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand], seal: Some(&seal), plate: Some(&kit.plate), fx: &fx_idle };
+            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand], seal: Some(&seal), clone_seal: None, plate: Some(&kit.plate), fx: &fx_idle };
             comp.compose(&input, &mut out);
             out
         }
@@ -39,7 +44,7 @@ pub fn demo_scene_frame(kind: SceneKind, substitution: SubstitutionKind) -> RgbF
             let mut fx = KawarimiEffect::new().with_kind(substitution);
             fx.trigger_for_mask(&mask, 42);
             fx.t = 0.58;
-            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[], seal: None, plate: Some(&kit.plate), fx: &fx };
+            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: Some(&kit.plate), fx: &fx };
             comp.compose(&input, &mut out);
             out
         }
@@ -47,7 +52,17 @@ pub fn demo_scene_frame(kind: SceneKind, substitution: SubstitutionKind) -> RgbF
             let hand = demo_hand(false);
             let (frame, mask) = kit.frame(Some(&hand));
             let seal = SealUpdate { score: 0.02, raw_score: 0.01, progress: 0.0, sealing: false, triggered: false, hand: None, per_hand: vec![0.01] };
-            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand], seal: Some(&seal), plate: Some(&kit.plate), fx: &fx_idle };
+            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[hand], seal: Some(&seal), clone_seal: None, plate: Some(&kit.plate), fx: &fx_idle };
+            comp.compose(&input, &mut out);
+            out
+        }
+        SceneKind::Clones => {
+            let hand = demo_hand(true);
+            let (frame, mask) = kit.frame(Some(&hand));
+            let mut fx = KawarimiEffect::new();
+            fx.trigger_clones(&mask, 42);
+            fx.t = 2.3;
+            let input = ComposeInput { frame: &frame, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: Some(&kit.plate), fx: &fx };
             comp.compose(&input, &mut out);
             out
         }
@@ -101,6 +116,19 @@ pub fn hud_for_scene(kind: SceneKind) -> Hud {
             hud.countdown = Some(1.8);
             hud.trigger_serial = 0;
             hud.plate_serial = 0;
+        }
+        SceneKind::Clones => {
+            hud.hands = 0;
+            hud.sealing = false;
+            hud.seal_progress = 0.0;
+            hud.seal_score = 0.0;
+            hud.clone_sealing = false;
+            hud.clone_progress = 1.0;
+            hud.clone_score = 0.98;
+            hud.effect_active = true;
+            hud.effect_clones = true;
+            hud.effect_t = 2.3;
+            hud.trigger_serial = 1;
         }
     }
     hud

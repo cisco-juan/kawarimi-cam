@@ -12,6 +12,8 @@ pub enum SubstitutionKind {
     Crate,
     Rock,
     TrainingDummy,
+    /// A user-uploaded image fitted to the substitution canvas.
+    Custom,
 }
 
 impl Default for SubstitutionKind {
@@ -22,12 +24,13 @@ impl Default for SubstitutionKind {
 
 impl SubstitutionKind {
     /// All kinds in menu/index order (`index()` matches the position in this array).
-    pub const ALL: [SubstitutionKind; 5] = [
+    pub const ALL: [SubstitutionKind; 6] = [
         SubstitutionKind::Log,
         SubstitutionKind::Barrel,
         SubstitutionKind::Crate,
         SubstitutionKind::Rock,
         SubstitutionKind::TrainingDummy,
+        SubstitutionKind::Custom,
     ];
 
     pub fn index(self) -> u8 {
@@ -37,6 +40,7 @@ impl SubstitutionKind {
             SubstitutionKind::Crate => 2,
             SubstitutionKind::Rock => 3,
             SubstitutionKind::TrainingDummy => 4,
+            SubstitutionKind::Custom => 5,
         }
     }
 
@@ -47,6 +51,7 @@ impl SubstitutionKind {
             2 => SubstitutionKind::Crate,
             3 => SubstitutionKind::Rock,
             4 => SubstitutionKind::TrainingDummy,
+            5 => SubstitutionKind::Custom,
             _ => SubstitutionKind::Log,
         }
     }
@@ -59,6 +64,7 @@ impl SubstitutionKind {
             SubstitutionKind::Crate => "Crate",
             SubstitutionKind::Rock => "Rock",
             SubstitutionKind::TrainingDummy => "Training Dummy",
+            SubstitutionKind::Custom => "Custom image",
         }
     }
 
@@ -70,6 +76,7 @@ impl SubstitutionKind {
             SubstitutionKind::Crate => "A sturdy wooden crate with planks and an X brace.",
             SubstitutionKind::Rock => "A mossy cel-shaded boulder.",
             SubstitutionKind::TrainingDummy => "A straw-stuffed training dummy with a painted bullseye.",
+            SubstitutionKind::Custom => "Your own uploaded image, fitted to the substitution.",
         }
     }
 }
@@ -220,12 +227,165 @@ impl SubstitutionSprite {
             SubstitutionKind::Crate => build_crate(),
             SubstitutionKind::Rock => build_rock(),
             SubstitutionKind::TrainingDummy => build_training_dummy(),
+            SubstitutionKind::Custom => build_custom_placeholder(),
         }
+    }
+
+    /// Fit a straight-alpha RGBA8 image onto the 384x384 substitution canvas.
+    ///
+    /// The image is scaled to fit a 340x330 content box (preserving aspect ratio), centered
+    /// horizontally and bottom-aligned at y = 362 so it sits on the same baseline as the
+    /// built-in sprites. Alpha is preserved (transparent pixels stay transparent).
+    pub fn from_image_rgba(width: usize, height: usize, rgba: &[u8]) -> Option<SubstitutionSprite> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let need = width.checked_mul(height)?.checked_mul(4)?;
+        if rgba.len() != need {
+            return None;
+        }
+        let wf = width as f32;
+        let hf = height as f32;
+        let fit_w = 340.0f32;
+        let fit_h = 330.0f32;
+        let scale = (fit_w / wf).min(fit_h / hf);
+        let dw = wf * scale;
+        let dh = hf * scale;
+        let x0 = (SIZE as f32 - dw) * 0.5;
+        let y0 = SPRITE_ANCHOR[1] - dh;
+
+        let mut c = Canvas::new(SIZE, SIZE);
+        // Supersample when downscaling so large uploads stay smooth.
+        let n = if scale < 1.0 { ((1.0 / scale).ceil() as usize).clamp(2, 8) } else { 1 };
+        let px0 = x0.floor().max(0.0) as usize;
+        let px1 = (x0 + dw).ceil().clamp(0.0, SIZE as f32) as usize;
+        let py0 = y0.floor().max(0.0) as usize;
+        let py1 = (y0 + dh).ceil().clamp(0.0, SIZE as f32) as usize;
+        let inv_n = 1.0 / (n * n) as f32;
+
+        for y in py0..py1 {
+            let ov_y = ((y + 1) as f32).min(y0 + dh) - (y as f32).max(y0);
+            if ov_y <= 0.0 {
+                continue;
+            }
+            for x in px0..px1 {
+                let ov_x = ((x + 1) as f32).min(x0 + dw) - (x as f32).max(x0);
+                if ov_x <= 0.0 {
+                    continue;
+                }
+                let mut acc = [0.0f32; 4];
+                if n == 1 {
+                    // Bilinear sample at the pixel center, clamped into the fitted rect.
+                    let dx = (x as f32 + 0.5).clamp(x0, x0 + dw);
+                    let dy = (y as f32 + 0.5).clamp(y0, y0 + dh);
+                    let sx = ((dx - x0) / scale) - 0.5;
+                    let sy = ((dy - y0) / scale) - 0.5;
+                    let p = sample_straight_premul(rgba, width, height, sx, sy);
+                    let cov = (ov_x * ov_y).clamp(0.0, 1.0);
+                    for ch in 0..4 {
+                        acc[ch] = p[ch] * cov;
+                    }
+                } else {
+                    for syi in 0..n {
+                        let dy = y as f32 + (syi as f32 + 0.5) / n as f32;
+                        if dy < y0 || dy > y0 + dh {
+                            continue;
+                        }
+                        for sxi in 0..n {
+                            let dx = x as f32 + (sxi as f32 + 0.5) / n as f32;
+                            if dx < x0 || dx > x0 + dw {
+                                continue;
+                            }
+                            let sx = ((dx - x0) / scale) - 0.5;
+                            let sy = ((dy - y0) / scale) - 0.5;
+                            let p = sample_straight_premul(rgba, width, height, sx, sy);
+                            for ch in 0..4 {
+                                acc[ch] += p[ch] * inv_n;
+                            }
+                        }
+                    }
+                }
+                let px = &mut c.px[y * SIZE + x];
+                for ch in 0..4 {
+                    px[ch] = acc[ch].clamp(0.0, 1.0);
+                }
+            }
+        }
+        Some(SubstitutionSprite {
+            kind: SubstitutionKind::Custom,
+            canvas: c,
+            width: SIZE as u32,
+            height: SIZE as u32,
+            anchor: SPRITE_ANCHOR,
+        })
+    }
+
+    /// Wrap an already-fitted straight-alpha RGBA8 buffer (for example a 384x384 buffer
+    /// produced by `to_rgba8()` for a custom sprite) directly into a custom sprite.
+    pub fn from_canvas_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<SubstitutionSprite> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let need = w.checked_mul(h)?.checked_mul(4)?;
+        if rgba.len() != need {
+            return None;
+        }
+        let mut canvas = Canvas::new(w, h);
+        for (p, chunk) in canvas.px.iter_mut().zip(rgba.chunks_exact(4)) {
+            let a = chunk[3] as f32 / 255.0;
+            p[0] = chunk[0] as f32 / 255.0 * a;
+            p[1] = chunk[1] as f32 / 255.0 * a;
+            p[2] = chunk[2] as f32 / 255.0 * a;
+            p[3] = a;
+        }
+        Some(SubstitutionSprite {
+            kind: SubstitutionKind::Custom,
+            canvas,
+            width,
+            height,
+            anchor: SPRITE_ANCHOR,
+        })
     }
 
     pub fn to_rgba8(&self) -> Vec<u8> {
         self.canvas.to_rgba8()
     }
+}
+
+/// Bilinear sample of straight-alpha RGBA8 in premultiplied float space. Coordinates use
+/// pixel centers at integer positions. Returns `[r*a, g*a, b*a, a]` in 0..1.
+fn sample_straight_premul(rgba: &[u8], w: usize, h: usize, x: f32, y: f32) -> [f32; 4] {
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let get = |ix: usize, iy: usize| -> [f32; 4] {
+        let i = (iy * w + ix) * 4;
+        let a = rgba[i + 3] as f32 / 255.0;
+        [
+            rgba[i] as f32 / 255.0 * a,
+            rgba[i + 1] as f32 / 255.0 * a,
+            rgba[i + 2] as f32 / 255.0 * a,
+            a,
+        ]
+    };
+    let p00 = get(x0, y0);
+    let p10 = get(x1, y0);
+    let p01 = get(x0, y1);
+    let p11 = get(x1, y1);
+    let mut out = [0.0f32; 4];
+    for ch in 0..4 {
+        let top = p00[ch] * (1.0 - fx) + p10[ch] * fx;
+        let bot = p01[ch] * (1.0 - fx) + p11[ch] * fx;
+        out[ch] = top * (1.0 - fy) + bot * fy;
+    }
+    out
 }
 
 fn build_log() -> SubstitutionSprite {
@@ -1197,6 +1357,61 @@ fn build_training_dummy() -> SubstitutionSprite {
     sprite_from_canvas(SubstitutionKind::TrainingDummy, c)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Custom image placeholder: a framed cel-shaded photo card shown when no upload is set
+// ---------------------------------------------------------------------------------------------
+
+fn build_custom_placeholder() -> SubstitutionSprite {
+    let mut c = Canvas::new(SIZE, SIZE);
+
+    // Soft offset card shadow + ink outline + cream paper.
+    c.rounded_rect(80.0, 114.0, 236.0, 250.0, 22.0, rgb(190, 180, 158), 0.55);
+    c.rounded_rect(70.0, 102.0, 244.0, 252.0, 22.0, OUTLINE, 1.0);
+    c.rounded_rect(77.0, 109.0, 230.0, 238.0, 16.0, rgb(248, 243, 228), 1.0);
+
+    // Photo window: sky gradient bands, sun and two cel-shaded mountain ridges.
+    c.rounded_rect(92.0, 124.0, 200.0, 150.0, 10.0, OUTLINE, 1.0);
+    let sky_pts = [[98.0f32, 130.0], [286.0, 130.0], [286.0, 268.0], [98.0, 268.0]];
+    fill_polygon(&mut c, &sky_pts, 0.0, |_x, y, _| {
+        let t = ((y - 130.0) / 138.0).clamp(0.0, 1.0);
+        mix_rgb(rgb(110, 186, 236), rgb(196, 228, 246), t)
+    });
+    c.circle(146.0, 166.0, 22.0, OUTLINE, 1.0);
+    c.circle(146.0, 166.0, 17.0, rgb(252, 204, 84), 1.0);
+    c.circle(140.0, 160.0, 7.5, rgb(255, 236, 160), 0.95);
+    let ridge_back = [[98.0f32, 268.0], [156.0, 186.0], [214.0, 268.0]];
+    fill_polygon(&mut c, &ridge_back, 5.0, |x, y, _| {
+        if y < 206.0 && x < 156.0 {
+            rgb(122, 182, 196)
+        } else {
+            rgb(88, 148, 168)
+        }
+    });
+    let ridge_front = [[168.0f32, 268.0], [226.0, 196.0], [286.0, 268.0]];
+    fill_polygon(&mut c, &ridge_front, 5.0, |x, y, _| {
+        if y < 214.0 && x > 222.0 {
+            rgb(118, 176, 124)
+        } else {
+            rgb(84, 142, 96)
+        }
+    });
+    let ridge_ground = [[98.0f32, 268.0], [286.0, 268.0], [286.0, 250.0], [240.0, 262.0], [180.0, 254.0], [130.0, 264.0], [98.0, 258.0]];
+    fill_polygon(&mut c, &ridge_ground, 4.5, |_x, _y, _| rgb(64, 118, 82));
+
+    // Caption bars.
+    c.rounded_rect(98.0, 290.0, 130.0, 13.0, 6.5, rgb(196, 188, 170), 1.0);
+    c.rounded_rect(98.0, 310.0, 86.0, 11.0, 5.5, rgb(214, 206, 190), 1.0);
+    // Upload badge on the lower-right.
+    c.circle(258.0, 312.0, 24.0, OUTLINE, 1.0);
+    c.circle(258.0, 312.0, 18.5, rgb(240, 152, 52), 1.0);
+    c.circle(252.0, 306.0, 8.0, rgb(252, 204, 118), 0.9);
+    c.line(258.0, 321.0, 258.0, 303.0, 5.0, rgb(255, 250, 236), 1.0);
+    c.line(258.0, 303.0, 249.0, 311.0, 5.0, rgb(255, 250, 236), 1.0);
+    c.line(258.0, 303.0, 267.0, 311.0, 5.0, rgb(255, 250, 236), 1.0);
+
+    sprite_from_canvas(SubstitutionKind::Custom, c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,7 +1454,7 @@ mod tests {
     fn substitution_kind_indices_labels_descriptions_and_defaults() {
         assert_eq!(SubstitutionKind::default(), SubstitutionKind::Log);
         assert_eq!(SubstitutionKind::Log.index(), 0);
-        assert_eq!(SubstitutionKind::ALL.len(), 5);
+        assert_eq!(SubstitutionKind::ALL.len(), 6);
         for (i, kind) in SubstitutionKind::ALL.iter().copied().enumerate() {
             assert_eq!(kind.index() as usize, i, "ALL order must match index()");
             assert_eq!(SubstitutionKind::from_u8(kind.index()), kind);
@@ -1411,5 +1626,137 @@ mod tests {
         assert!(edge[3] > 0.9 && edge[0] < 0.3 && edge[1] < 0.25, "expected dark outline, got {edge:?}");
         let lit = px(x0 + 14, 240);
         assert!(lit[0] > 0.8 && lit[1] > 0.6 && lit[2] < 0.7, "expected bright straw highlight, got {lit:?}");
+    }
+
+    #[test]
+    fn custom_kind_index_from_u8_label_and_description() {
+        assert_eq!(SubstitutionKind::ALL.len(), 6);
+        assert_eq!(SubstitutionKind::Custom.index(), 5);
+        assert_eq!(SubstitutionKind::from_u8(5), SubstitutionKind::Custom);
+        assert_eq!(SubstitutionKind::Custom.label(), "Custom image");
+        assert!(!SubstitutionKind::Custom.description().trim().is_empty());
+    }
+
+    #[test]
+    fn from_image_rgba_fits_aspect_and_baseline_with_transparent_margins() {
+        // 200x100 opaque image: left half red, right half blue.
+        let (w, h) = (200usize, 100usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let [r, g, b] = if x < w / 2 { [230, 20, 20] } else { [20, 40, 230] };
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = 255;
+            }
+        }
+        let s = SubstitutionSprite::from_image_rgba(w, h, &rgba).expect("valid image");
+        assert_eq!(s.kind, SubstitutionKind::Custom);
+        assert_eq!((s.width, s.height), (384, 384));
+        assert_eq!(s.anchor, [192.0, 362.0]);
+        let px = |x: usize, y: usize| px_of(&s, x, y);
+        // Corners and margins stay transparent.
+        assert_eq!(px(2, 2)[3], 0.0);
+        assert_eq!(px(381, 381)[3], 0.0);
+        assert_eq!(px(192, 20)[3], 0.0, "space above the fitted image is transparent");
+        assert_eq!(px(192, 372)[3], 0.0, "space below the baseline is transparent");
+        assert_eq!(px(8, 300)[3], 0.0, "left margin is transparent");
+        // Content box: 340x170 centered horizontally (x 22..362), bottom at y=362 (y 192..362).
+        assert!(px(30, 358)[3] > 0.98 && px(30, 358)[0] > 0.8, "left half red near bottom-left: {:?}", px(30, 358));
+        assert!(px(350, 358)[3] > 0.98 && px(350, 358)[2] > 0.8, "right half blue near bottom-right: {:?}", px(350, 358));
+        assert!(px(100, 280)[0] > 0.8 && px(100, 280)[2] < 0.2, "left half stays red");
+        assert!(px(280, 280)[2] > 0.8 && px(280, 280)[0] < 0.2, "right half stays blue");
+        // Aspect ratio preserved: content spans ~340 wide and ~170 tall.
+        let mut min_x = 384;
+        let mut max_x = 0;
+        let mut min_y = 384;
+        let mut max_y = 0;
+        for y in 0..384 {
+            for x in 0..384 {
+                if px(x, y)[3] > 0.5 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let (cw, ch) = ((max_x - min_x + 1) as f32, (max_y - min_y + 1) as f32);
+        assert!((cw - 340.0).abs() <= 2.0, "content width {cw}");
+        assert!((ch - 170.0).abs() <= 2.0, "content height {ch}");
+        assert!((cw / ch - 2.0).abs() < 0.05, "aspect preserved: {cw}x{ch}");
+        assert!(min_y >= 190 && max_y <= 362, "bottom aligned to baseline: y {min_y}..{max_y}");
+        // No dark premultiplied fringes: opaque red pixel keeps its premultiplied colour.
+        let p = px(100, 280);
+        assert!((p[0] - 230.0 / 255.0).abs() < 0.02 && p[3] > 0.98);
+    }
+
+    #[test]
+    fn from_image_rgba_preserves_alpha_and_rejects_invalid_input() {
+        // 8x8 fully transparent with a semi-transparent green square in the middle.
+        let (w, h) = (8usize, 8usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 2..6 {
+            for x in 2..6 {
+                let i = (y * w + x) * 4;
+                rgba[i] = 40;
+                rgba[i + 1] = 220;
+                rgba[i + 2] = 60;
+                rgba[i + 3] = 128;
+            }
+        }
+        let s = SubstitutionSprite::from_image_rgba(w, h, &rgba).expect("valid");
+        let px = |x: usize, y: usize| px_of(&s, x, y);
+        assert_eq!(px(2, 2)[3], 0.0, "transparent corner stays transparent");
+        assert_eq!(px(60, 196)[3], 0.0, "transparent border stays transparent");
+        // The green square is centered horizontally and sits on the baseline (scaled 8x8 to
+        // 330x330; its inner 4x4 spans the middle half of that, around y=196).
+        let mid = px(192, 196);
+        assert!((mid[3] - 128.0 / 255.0).abs() < 0.03, "alpha preserved, got {:?}", mid);
+        assert!(mid[1] > mid[0] && mid[1] > mid[2], "green preserved, got {mid:?}");
+
+        assert!(SubstitutionSprite::from_image_rgba(0, 4, &[]).is_none());
+        assert!(SubstitutionSprite::from_image_rgba(4, 0, &[]).is_none());
+        assert!(SubstitutionSprite::from_image_rgba(2, 2, &[0u8; 15]).is_none());
+        assert!(SubstitutionSprite::from_image_rgba(2, 2, &[0u8; 16]).is_some());
+    }
+
+    #[test]
+    fn from_canvas_rgba_roundtrips_to_rgba8_and_rejects_bad_buffers() {
+        // Build an image with opaque, semi-transparent and transparent pixels.
+        let (w, h) = (16usize, 16usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if x < 8 {
+                    rgba[i..i + 4].copy_from_slice(&[200, 90, 40, 255]);
+                } else if y < 8 {
+                    rgba[i..i + 4].copy_from_slice(&[30, 180, 220, 160]);
+                }
+            }
+        }
+        let fitted = SubstitutionSprite::from_image_rgba(w, h, &rgba).unwrap();
+        let bytes = fitted.to_rgba8();
+        assert_eq!(bytes.len(), 384 * 384 * 4);
+        let wrapped = SubstitutionSprite::from_canvas_rgba(384, 384, &bytes).expect("valid buffer");
+        assert_eq!(wrapped.kind, SubstitutionKind::Custom);
+        assert_eq!(wrapped.anchor, [192.0, 362.0]);
+        assert_eq!((wrapped.width, wrapped.height), (384, 384));
+        assert_eq!(wrapped.to_rgba8(), bytes, "RGBA8 roundtrip should preserve pixels");
+
+        assert!(SubstitutionSprite::from_canvas_rgba(0, 384, &[]).is_none());
+        assert!(SubstitutionSprite::from_canvas_rgba(384, 0, &[]).is_none());
+        assert!(SubstitutionSprite::from_canvas_rgba(2, 2, &[0u8; 15]).is_none());
+        let tiny = SubstitutionSprite::from_canvas_rgba(2, 2, &[10, 20, 30, 255, 40, 50, 60, 0, 1, 2, 3, 128, 4, 5, 6, 255]).unwrap();
+        assert_eq!((tiny.width, tiny.height), (2, 2));
+        assert_eq!(tiny.anchor, [192.0, 362.0]);
+        let out = tiny.to_rgba8();
+        assert_eq!(&out[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&out[4..8], &[0, 0, 0, 0]);
+        assert_eq!(out[11], 128);
+        assert!((out[8] as i32 - 1).abs() <= 1);
     }
 }

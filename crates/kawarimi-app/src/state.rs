@@ -1,10 +1,13 @@
 //! App state shared by the view, the keyboard handler and the worker thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
+use kawarimi_core::sprites::SubstitutionKind;
 use rune::{AppHandle, NativeSurface, Pixels};
 
+use crate::custom_image;
 use crate::settings::Settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +16,7 @@ pub enum SceneKind {
     Seal,
     Kawarimi,
     Setup,
+    Clones,
 }
 
 /// Everything the worker thread publishes to the UI (throttled to ~12 Hz).
@@ -22,7 +26,11 @@ pub struct Hud {
     pub seal_score: f32,
     pub sealing: bool,
     pub seal_progress: f32,
+    pub clone_sealing: bool,
+    pub clone_progress: f32,
+    pub clone_score: f32,
     pub effect_active: bool,
+    pub effect_clones: bool,
     pub effect_t: f32,
     pub plate_locked: bool,
     pub plate_clean: bool,
@@ -48,7 +56,11 @@ impl Default for Hud {
             seal_score: 0.0,
             sealing: false,
             seal_progress: 0.0,
+            clone_sealing: false,
+            clone_progress: 0.0,
+            clone_score: 0.0,
             effect_active: false,
+            effect_clones: false,
             effect_t: 0.0,
             plate_locked: false,
             plate_clean: false,
@@ -76,8 +88,11 @@ pub struct Controls {
     pub sensitivity: AtomicU8,
     pub substitution_kind: AtomicU8,
     pub trigger: AtomicBool,
+    pub trigger_clones: AtomicBool,
     pub recapture: AtomicBool,
     pub retry_camera: AtomicBool,
+    /// Fitted 384x384 RGBA8 custom sprite shared with the worker (`None` clears it).
+    pub custom_sprite: std::sync::Mutex<Option<Arc<Vec<u8>>>>,
 }
 
 impl Controls {
@@ -88,9 +103,23 @@ impl Controls {
             sensitivity: AtomicU8::new(settings.sensitivity.index()),
             substitution_kind: AtomicU8::new(settings.substitution_kind.index()),
             trigger: AtomicBool::new(false),
+            trigger_clones: AtomicBool::new(false),
             recapture: AtomicBool::new(false),
             retry_camera: AtomicBool::new(false),
+            custom_sprite: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Replace the fitted custom-sprite buffer visible to the worker thread.
+    pub fn set_custom_sprite(&self, bytes: Option<Vec<u8>>) {
+        if let Ok(mut slot) = self.custom_sprite.lock() {
+            *slot = bytes.map(Arc::new);
+        }
+    }
+
+    /// Snapshot the shared custom-sprite buffer (cheap `Arc` clone).
+    pub fn custom_sprite_snapshot(&self) -> Option<Arc<Vec<u8>>> {
+        self.custom_sprite.lock().ok().and_then(|slot| slot.clone())
     }
 }
 
@@ -105,7 +134,12 @@ pub struct State {
     /// True while the settings modal is open.
     pub settings_open: bool,
     /// Pre-rendered substitution sprites as RGBA pixels, indexed by `SubstitutionKind::index()`.
+    /// Entry 5 (Custom) is the fitted user image or the placeholder while none is loaded.
     pub kind_pixels: Vec<Pixels>,
+    /// Fitted 384x384 RGBA8 bytes of the current custom image, if loaded.
+    pub custom_fitted: Option<Vec<u8>>,
+    /// Last custom-image upload/startup error to show in the settings modal.
+    pub custom_error: Option<String>,
     /// Latest background plate thumbnail (from the worker).
     pub plate_thumb: Pixels,
     pub plate_thumb_serial: u64,
@@ -124,5 +158,55 @@ impl State {
         if let Err(e) = self.settings.save() {
             eprintln!("{}", crate::i18n::save_failed(self.settings.language, Settings::path().display(), e));
         }
+    }
+
+    /// Publish a custom-image change everywhere: the worker slot, the Custom preview pixels,
+    /// the selected-kind atomic, the persisted settings and disk.
+    pub fn publish_custom_image(&mut self, path: Option<String>, fitted: Option<Vec<u8>>, kind: Option<SubstitutionKind>) {
+        self.custom_fitted = fitted;
+        self.controls.set_custom_sprite(self.custom_fitted.clone());
+        let idx = SubstitutionKind::Custom.index() as usize;
+        self.kind_pixels[idx] = match &self.custom_fitted {
+            Some(bytes) => custom_image::fitted_pixels(bytes),
+            None => custom_image::placeholder_pixels(),
+        };
+        self.settings.custom_image = path;
+        if let Some(kind) = kind {
+            self.settings.substitution_kind = kind;
+        }
+        self.controls.substitution_kind.store(self.settings.substitution_kind.index(), Ordering::Relaxed);
+        self.persist_settings();
+    }
+
+    /// Load `path` as the custom substitution image and select the Custom kind. On failure the
+    /// previous image/kind stay untouched and `custom_error` carries a localized message.
+    pub fn upload_custom_image(&mut self, path: &Path) -> Result<(), String> {
+        let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        match custom_image::load_fitted(&absolute) {
+            Ok((fitted, _pixels)) => {
+                self.custom_error = None;
+                self.publish_custom_image(
+                    Some(absolute.display().to_string()),
+                    Some(fitted),
+                    Some(SubstitutionKind::Custom),
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.custom_error = Some(crate::i18n::custom_image_load_failed(self.settings.language, &e));
+                Err(e)
+            }
+        }
+    }
+
+    /// Clear the custom image and its preview; if Custom is selected, fall back to the Log kind.
+    pub fn remove_custom_image(&mut self) {
+        self.custom_error = None;
+        let next_kind = if self.settings.substitution_kind == SubstitutionKind::Custom {
+            Some(SubstitutionKind::Log)
+        } else {
+            None
+        };
+        self.publish_custom_image(None, None, next_kind);
     }
 }

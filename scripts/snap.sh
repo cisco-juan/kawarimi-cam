@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Render the four headless scenes into ./screenshots (needs a debug build; see scripts/run.sh).
+# Render the five headless scenes into ./screenshots (needs a debug build; see scripts/run.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RUNE_TARGET="${RUNE_TARGET_DIR:-$HOME/pc-agent/desktop/target}"
@@ -9,7 +9,7 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 mkdir -p screenshots
-for scene in live seal kawarimi setup; do
+for scene in live seal kawarimi setup clones; do
   "$BIN" --scene "$scene" --snap "screenshots/${scene}.png" >/dev/null
   echo "rendered screenshots/${scene}.png"
 done

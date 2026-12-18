@@ -8,7 +8,7 @@
 
 use crate::draw::{ease_out_back, hash2, mix_rgb, Canvas};
 use crate::frame::{smoothstep, Mask, RgbFrame};
-use crate::gesture::{seal_features, SealUpdate};
+use crate::gesture::{seal_features, CloneSealUpdate, SealUpdate};
 use crate::hand::{Hand, FINGERTIPS, HAND_CONNECTIONS};
 use crate::sprites::{SubstitutionKind, SubstitutionSprite};
 
@@ -16,6 +16,22 @@ pub const FX_DURATION: f32 = 2.45;
 /// Time before the end when the log puffs out and the person fades back in.
 pub const FADE_OUT: f32 = 0.38;
 const FADE_OUT_START: f32 = FX_DURATION - FADE_OUT;
+
+/// Which effect timeline the compositor plays when `KawarimiEffect::active` is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectMode {
+    /// Classic substitution: log (or selected object) replaces the person.
+    Substitution,
+    /// Shadow clones: cutouts of the person fill the screen, then burst into smoke.
+    ShadowClones,
+}
+
+// Clone-effect timeline markers shared with the renderer in `clones`.
+pub(crate) const CLONE_REVEAL_START: f32 = 2.96;
+pub(crate) const CLONE_REVEAL_END: f32 = 3.36;
+pub(crate) const CLONE_BURST_START: f32 = 2.72;
+pub(crate) const CLONE_BURST_SHOCK_LEN: f32 = 0.42;
+pub(crate) const CLONE_BURST_FLASH_LEN: f32 = 0.22;
 
 #[derive(Clone, Debug)]
 pub struct KawarimiEffect {
@@ -29,6 +45,13 @@ pub struct KawarimiEffect {
     pub seed: u32,
     /// Which substitution object pops in (defaults to the classic log).
     pub kind: SubstitutionKind,
+    /// Active effect timeline (substitution by default; clones set their own trigger).
+    pub mode: EffectMode,
+}
+
+impl KawarimiEffect {
+    /// Duration of the shadow-clones effect.
+    pub const CLONE_FX_DURATION: f32 = 3.6;
 }
 
 impl Default for KawarimiEffect {
@@ -47,6 +70,7 @@ impl KawarimiEffect {
             log_height: 0.55,
             seed: 1,
             kind: SubstitutionKind::Log,
+            mode: EffectMode::Substitution,
         }
     }
 
@@ -64,6 +88,8 @@ impl KawarimiEffect {
     pub fn trigger(&mut self, anchor: [f32; 2], log_height: f32, seed: u32) {
         self.active = true;
         self.t = 0.0;
+        self.duration = FX_DURATION;
+        self.mode = EffectMode::Substitution;
         self.anchor = [anchor[0].clamp(0.08, 0.92), anchor[1].clamp(0.35, 0.98)];
         self.log_height = log_height.clamp(0.25, 0.85);
         self.seed = seed;
@@ -85,6 +111,33 @@ impl KawarimiEffect {
         }
     }
 
+    /// Trigger the shadow-clones effect, anchored on the person's center in `mask`.
+    pub fn trigger_clones(&mut self, mask: &Mask, seed: u32) {
+        let h = mask.height.max(1) as f32;
+        let w = mask.width.max(1) as f32;
+        let (anchor, log_height) = if let Some(bb) = mask.bbox(0.5) {
+            let person_h = bb.height() / h;
+            let log_h = (person_h * 0.68).clamp(0.32, 0.82);
+            let ax = (bb.center()[0] / w).clamp(0.08, 0.92);
+            let ay = (bb.center()[1] / h).clamp(0.08, 0.92);
+            ([ax, ay], log_h)
+        } else {
+            ([0.5, 0.5], 0.55)
+        };
+        self.active = true;
+        self.t = 0.0;
+        self.duration = Self::CLONE_FX_DURATION;
+        self.mode = EffectMode::ShadowClones;
+        self.anchor = anchor;
+        self.log_height = log_height;
+        self.seed = seed;
+    }
+
+    /// True when the effect is in shadow-clone mode.
+    pub fn is_clones(&self) -> bool {
+        self.mode == EffectMode::ShadowClones
+    }
+
     /// Advance the effect; returns true while it is (or just was) active.
     pub fn update(&mut self, dt: f32) -> bool {
         if !self.active {
@@ -103,6 +156,13 @@ impl KawarimiEffect {
         if !self.active {
             return 0.0;
         }
+        if self.mode == EffectMode::ShadowClones {
+            // The plate replaces the live person from the start and hands back to the live
+            // frame once the final smoke burst has faded.
+            let in_ = smoothstep(0.0, 0.10, self.t);
+            let out = 1.0 - smoothstep(CLONE_REVEAL_START, CLONE_REVEAL_END, self.t);
+            return in_ * out;
+        }
         let in_ = smoothstep(0.0, 0.10, self.t);
         let out = 1.0 - smoothstep(FADE_OUT_START + 0.06, self.duration - 0.02, self.t);
         in_ * out
@@ -111,6 +171,12 @@ impl KawarimiEffect {
     pub fn log_alpha(&self) -> f32 {
         if !self.active {
             return 0.0;
+        }
+        if self.mode == EffectMode::ShadowClones {
+            // Global visibility of the clone army: fades out quickly when the big smoke hits.
+            let enter = smoothstep(0.03, 0.14, self.t);
+            let leave = 1.0 - smoothstep(2.80, 3.04, self.t);
+            return enter * leave;
         }
         let appear = smoothstep(0.01, 0.12, self.t);
         let leave = 1.0 - smoothstep(FADE_OUT_START, FADE_OUT_START + 0.11, self.t);
@@ -139,18 +205,53 @@ impl KawarimiEffect {
 
     /// Pixel offset of the camera shake for frame height `h`.
     pub fn shake_px(&self, h: f32) -> [f32; 2] {
-        if !self.active || self.t > 0.5 {
+        if !self.active {
             return [0.0, 0.0];
         }
         let scale = h / 480.0;
-        let amp = 8.5 * scale * (-self.t * 12.0).exp() * smoothstep(0.0, 0.02, self.t);
         let p = (self.seed % 97) as f32 * 0.61;
+        if self.mode == EffectMode::ShadowClones {
+            let mut amp = 0.0f32;
+            // Short intro shake.
+            if self.t <= 0.5 {
+                amp += 8.5 * scale * (-self.t * 12.0).exp() * smoothstep(0.0, 0.02, self.t);
+            }
+            // Stronger jolt when the big smoke burst blows the clones away.
+            let bt = self.t - CLONE_BURST_START;
+            if bt > 0.0 && bt < CLONE_BURST_SHOCK_LEN {
+                amp += 12.0 * scale * (-bt * 13.0).exp() * smoothstep(0.0, 0.03, bt);
+            }
+            return [amp * (self.t * 82.0 + p).sin(), amp * (self.t * 71.0 + p * 1.7).cos()];
+        }
+        if self.t > 0.5 {
+            return [0.0, 0.0];
+        }
+        let amp = 8.5 * scale * (-self.t * 12.0).exp() * smoothstep(0.0, 0.02, self.t);
         [amp * (self.t * 82.0 + p).sin(), amp * (self.t * 71.0 + p * 1.7).cos()]
     }
 
-    /// 0..1 white flash right at the trigger instant.
+    /// 0..1 white flash right at the trigger instant (plus a burst flash for clones).
     pub fn flash_alpha(&self) -> f32 {
-        if !self.active || self.t > 0.14 {
+        if !self.active {
+            return 0.0;
+        }
+        if self.mode == EffectMode::ShadowClones {
+            let initial = if self.t <= 0.14 {
+                let u = (self.t / 0.14).clamp(0.0, 1.0);
+                (1.0 - u).powi(2) * 0.58
+            } else {
+                0.0
+            };
+            let bt = self.t - CLONE_BURST_START;
+            let burst = if bt >= 0.0 && bt <= CLONE_BURST_FLASH_LEN {
+                let u = (bt / CLONE_BURST_FLASH_LEN).clamp(0.0, 1.0);
+                (1.0 - u).powi(2) * 0.50
+            } else {
+                0.0
+            };
+            return initial.max(burst);
+        }
+        if self.t > 0.14 {
             return 0.0;
         }
         let u = (self.t / 0.14).clamp(0.0, 1.0);
@@ -244,8 +345,10 @@ fn make_burst(seed: u32, t0: f32, pairs: usize, life_scale: f32, size_scale: f32
 pub struct Compositor {
     layer: Canvas,
     scratch: Vec<u8>,
-    /// Current substitution sprite, rebuilt lazily when `KawarimiEffect::kind` changes.
+    /// Built-in substitution sprite, rebuilt lazily when `KawarimiEffect::kind` changes.
     pub sprite: SubstitutionSprite,
+    /// Optional user-uploaded sprite used when `KawarimiEffect::kind == Custom`.
+    custom_sprite: Option<SubstitutionSprite>,
     pub show_skeleton: bool,
 }
 
@@ -256,6 +359,9 @@ pub struct ComposeInput<'a> {
     pub hands: &'a [Hand],
     /// Latest seal tracker output, used for skeleton colors and the progress arc.
     pub seal: Option<&'a SealUpdate>,
+    /// Latest two-hand clone-seal tracker output, used to highlight both hands and draw the
+    /// progress ring at the crossing of their finger bundles.
+    pub clone_seal: Option<&'a CloneSealUpdate>,
     /// Complete background plate to reveal behind the person.
     pub plate: Option<&'a RgbFrame>,
     pub fx: &'a KawarimiEffect,
@@ -267,15 +373,22 @@ impl Compositor {
             layer: Canvas::new(1, 1),
             scratch: Vec::new(),
             sprite: SubstitutionSprite::build_kind(SubstitutionKind::Log),
+            custom_sprite: None,
             show_skeleton: true,
         }
     }
 
-    /// Select (and pre-build) the substitution sprite to draw.
+    /// Select (and pre-build) the built-in substitution sprite to draw.
     pub fn set_kind(&mut self, kind: SubstitutionKind) {
         if self.sprite.kind != kind {
             self.sprite = SubstitutionSprite::build_kind(kind);
         }
+    }
+
+    /// Set (or clear) the uploaded custom image used when `fx.kind == Custom`.
+    /// Passing `None` makes `Custom` fall back to the built-in log.
+    pub fn set_custom_sprite(&mut self, sprite: Option<SubstitutionSprite>) {
+        self.custom_sprite = sprite;
     }
 
     pub fn compose(&mut self, input: &ComposeInput, out: &mut RgbFrame) {
@@ -293,7 +406,11 @@ impl Compositor {
         }
 
         if input.fx.active {
-            self.compose_kawarimi(input, out);
+            if input.fx.mode == EffectMode::ShadowClones {
+                crate::clones::compose_clones(input, &mut self.layer, &mut self.scratch, out);
+            } else {
+                self.compose_kawarimi(input, out);
+            }
         } else if self.show_skeleton && !input.hands.is_empty() {
             self.draw_skeletons(input, out);
         }
@@ -304,7 +421,15 @@ impl Compositor {
         let h = input.frame.height;
         let fx = input.fx;
         let scale = h as f32 / 480.0;
-        self.set_kind(fx.kind);
+        if fx.kind == SubstitutionKind::Custom {
+            // Never build a procedural sprite for Custom: use the stored upload if present,
+            // otherwise fall back to the built-in log (rebuilt lazily if needed).
+            if self.custom_sprite.is_none() && self.sprite.kind != SubstitutionKind::Log {
+                self.sprite = SubstitutionSprite::build_kind(SubstitutionKind::Log);
+            }
+        } else {
+            self.set_kind(fx.kind);
+        }
 
         // 1. Replace the person with the background plate using a hole-filled, softly grown
         //    matte (hair and shoulder edges blend out instead of leaving a halo).
@@ -388,10 +513,15 @@ impl Compositor {
             layer.ellipse(ax, ay + 1.0, sh_rx * 0.72, sh_ry * 0.72, 0.0, [0.0, 0.0, 0.0], 0.24 * la);
         }
 
-        // Substitution sprite.
+        // Substitution sprite (built-in, or the uploaded image when kind == Custom).
         if la > 0.01 {
-            let sprite_scale = (log_px / self.sprite.height as f32) * fx.log_scale();
-            layer.blit_transformed(&self.sprite.canvas, [ax, ay], self.sprite.anchor, sprite_scale, fx.log_rotation(), la);
+            let sprite = if fx.kind == SubstitutionKind::Custom {
+                self.custom_sprite.as_ref().unwrap_or(&self.sprite)
+            } else {
+                &self.sprite
+            };
+            let sprite_scale = (log_px / sprite.height.max(1) as f32) * fx.log_scale();
+            layer.blit_transformed(&sprite.canvas, [ax, ay], sprite.anchor, sprite_scale, fx.log_rotation(), la);
         }
 
         // Front clouds (over the log base) + leaves.
@@ -456,15 +586,62 @@ impl Compositor {
         layer.clear();
         let aspect = w / h.max(1.0);
 
+        // Two-hand clone seal: both paired hands light up amber together from the clone score,
+        // and the progress ring sits at the crossing of their finger bundles.
+        let clone_pair = input.clone_seal.and_then(|c| {
+            let (ia, ib) = c.hands?;
+            let score = c.score.max(c.raw_score);
+            if score > 0.06 && ia != ib && ia < input.hands.len() && ib < input.hands.len() {
+                Some((ia, ib, score))
+            } else {
+                None
+            }
+        });
+        let pt_of = |hand: &Hand, i: usize| -> [f32; 2] { [hand.landmarks[i].x * w, hand.landmarks[i].y * h] };
+        let crossing = clone_pair.map(|(ia, ib, _)| {
+            let bundle = |hand: &Hand| -> ([f32; 2], [f32; 2]) {
+                let p5 = pt_of(hand, 5);
+                let p9 = pt_of(hand, 9);
+                let p8 = pt_of(hand, 8);
+                let p12 = pt_of(hand, 12);
+                let mcp = [(p5[0] + p9[0]) * 0.5, (p5[1] + p9[1]) * 0.5];
+                let tip = [(p8[0] + p12[0]) * 0.5, (p8[1] + p12[1]) * 0.5];
+                (mcp, tip)
+            };
+            let (a0, a1) = bundle(&input.hands[ia]);
+            let (b0, b1) = bundle(&input.hands[ib]);
+            let r = [a1[0] - a0[0], a1[1] - a0[1]];
+            let s = [b1[0] - b0[0], b1[1] - b0[1]];
+            let denom = r[0] * s[1] - r[1] * s[0];
+            if denom.abs() > 1e-4 {
+                let qp = [b0[0] - a0[0], b0[1] - a0[1]];
+                let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
+                let u = (qp[0] * r[1] - qp[1] * r[0]) / denom;
+                if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                    return [a0[0] + r[0] * t, a0[1] + r[1] * t];
+                }
+            }
+            // Nearly parallel or not overlapping: midpoint between the two bundle midpoints.
+            let mid_a = [(a0[0] + a1[0]) * 0.5, (a0[1] + a1[1]) * 0.5];
+            let mid_b = [(b0[0] + b1[0]) * 0.5, (b0[1] + b1[1]) * 0.5];
+            [(mid_a[0] + mid_b[0]) * 0.5, (mid_a[1] + mid_b[1]) * 0.5]
+        });
+
         for (hi, hand) in input.hands.iter().enumerate() {
             let feats = seal_features(hand, aspect);
-            let score = input.seal.and_then(|s| s.per_hand.get(hi).copied()).unwrap_or(feats.score);
+            let hand_score = input.seal.and_then(|s| s.per_hand.get(hi).copied()).unwrap_or(feats.score);
+            let in_clone_pair = clone_pair.map_or(false, |(ia, ib, _)| hi == ia || hi == ib);
+            let score = match clone_pair {
+                Some((_, _, clone_score)) if in_clone_pair => clone_score,
+                _ => hand_score,
+            };
             let hot = smoothstep(0.22, 0.80, score);
             let base = [0.42, 0.92, 0.98];
             let amber = [1.0, 0.68, 0.20];
             let col = mix_rgb(base, amber, hot);
-            let pt = |i: usize| -> [f32; 2] { [hand.landmarks[i].x * w, hand.landmarks[i].y * h] };
-            let is_best = input.seal.and_then(|s| s.hand) == Some(hi) || (input.seal.is_none() && feats.score > 0.0);
+            let pt = |i: usize| -> [f32; 2] { pt_of(hand, i) };
+            let is_best = !in_clone_pair
+                && (input.seal.and_then(|s| s.hand) == Some(hi) || (input.seal.is_none() && feats.score > 0.0));
 
             // Glow pass + core pass for every bone.
             for &(a, b) in HAND_CONNECTIONS.iter() {
@@ -521,6 +698,36 @@ impl Compositor {
                 layer.circle(cx, cy, 3.0 * scale, [1.0, 0.95, 0.85], 0.85 * smoothstep(0.06, 0.5, score));
             }
         }
+
+        // Clone-seal progress ring at the crossing of the two finger bundles.
+        if let (Some((ia, ib, clone_score)), Some([cx, cy])) = (clone_pair, crossing) {
+            let palm_of = |hand: &Hand| {
+                let p0 = pt_of(hand, 0);
+                let p9 = pt_of(hand, 9);
+                ((p9[0] - p0[0]).powi(2) + (p9[1] - p0[1]).powi(2)).sqrt()
+            };
+            let palm_px = (palm_of(&input.hands[ia]) + palm_of(&input.hands[ib])) * 0.5;
+            let r = (palm_px * 0.42).clamp(26.0 * scale, 68.0 * scale);
+            let progress = input.clone_seal.map(|c| c.progress).unwrap_or(0.0);
+            let amber = [1.0, 0.68, 0.20];
+            let a0 = -std::f32::consts::FRAC_PI_2;
+            layer.ring(cx, cy, r, 9.0 * scale, [0.03, 0.05, 0.08], 0.55);
+            if progress > 0.002 {
+                let col2 = if progress >= 0.999 { [1.0, 0.83, 0.42] } else { amber };
+                layer.arc(cx, cy, r, 9.0 * scale, a0 - 0.02, a0 + progress * std::f32::consts::TAU + 0.02, col2, 0.55);
+                layer.arc(
+                    cx,
+                    cy,
+                    r,
+                    5.5 * scale,
+                    a0,
+                    a0 + progress * std::f32::consts::TAU,
+                    if progress >= 0.999 { [1.0, 0.97, 0.82] } else { [1.0, 0.82, 0.38] },
+                    1.0,
+                );
+            }
+            layer.circle(cx, cy, 3.0 * scale, [1.0, 0.95, 0.85], 0.85 * smoothstep(0.06, 0.5, clone_score));
+        }
         layer.composite_over(out, 1.0);
     }
 }
@@ -533,7 +740,7 @@ impl Default for Compositor {
 
 /// A puffy cel-shaded anime smoke cloud: union of lobes with a bold ink outline, flat warm-white
 /// fill, hard shadow shapes on the lower-right and a clean highlight on the upper-left.
-fn draw_cloud(layer: &mut Canvas, cx: f32, cy: f32, r: f32, rot: f32, alpha: f32, seed: u32) {
+pub(crate) fn draw_cloud(layer: &mut Canvas, cx: f32, cy: f32, r: f32, rot: f32, alpha: f32, seed: u32) {
     if r <= 3.0 || alpha <= 0.01 {
         return;
     }
@@ -624,7 +831,7 @@ fn draw_leaf_particle(layer: &mut Canvas, leaf: &Leaf, ax: f32, ay: f32, log_px:
     layer.line(x - co * rx * 0.85, y - s * rx * 0.85, x + co * rx * 0.75, y + s * rx * 0.75, 1.6, light, alpha * 0.8);
 }
 
-fn shift_frame(frame: &mut RgbFrame, dx: i32, dy: i32, scratch: &mut Vec<u8>) {
+pub(crate) fn shift_frame(frame: &mut RgbFrame, dx: i32, dy: i32, scratch: &mut Vec<u8>) {
     let w = frame.width as i32;
     let h = frame.height as i32;
     if w <= 0 || h <= 0 {
@@ -710,10 +917,10 @@ mod tests {
         assert_eq!(comp.sprite.kind, SubstitutionKind::Log);
         let mut out_log = RgbFrame::new(160, 120);
         let mut out_barrel = RgbFrame::new(160, 120);
-        let in_log = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: Some(&plate), fx: &log_fx };
+        let in_log = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: Some(&plate), fx: &log_fx };
         comp.compose(&in_log, &mut out_log);
         assert_eq!(comp.sprite.kind, SubstitutionKind::Log);
-        let in_barrel = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: Some(&plate), fx: &barrel_fx };
+        let in_barrel = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: Some(&plate), fx: &barrel_fx };
         comp.compose(&in_barrel, &mut out_barrel);
         assert_eq!(comp.sprite.kind, SubstitutionKind::Barrel, "compositor follows fx.kind");
         let diff = out_log.data.iter().zip(out_barrel.data.iter()).filter(|(a, b)| a != b).count();
@@ -744,7 +951,7 @@ mod tests {
         fx.trigger_for_mask(&mask, 11);
         fx.t = 0.55; // steady hold: no flash, no shake
 
-        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: Some(&plate), fx: &fx };
+        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: Some(&plate), fx: &fx };
         comp.compose(&input, &mut out);
 
         // Where the person was (above the log, where any smoke is almost gone), the output
@@ -771,7 +978,7 @@ mod tests {
 
         // Once the effect finishes the live frame is restored untouched.
         while fx.update(0.05) {}
-        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: Some(&plate), fx: &fx };
+        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: Some(&plate), fx: &fx };
         comp.compose(&input, &mut out);
         assert_eq!(out.get(80, 70), [230, 90, 60], "live person returns after the effect");
         assert_eq!(out.data, live.data);
@@ -785,7 +992,7 @@ mod tests {
         let mut fx = KawarimiEffect::new();
         fx.trigger([0.5, 0.9], 0.6, 5);
         fx.t = 0.6;
-        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: None, fx: &fx };
+        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, clone_seal: None, plate: None, fx: &fx };
         comp.compose(&input, &mut out);
         assert_eq!(out.get(55, 26), [230, 90, 60], "without a plate the person pixels stay");
         let anchor_px = 80usize;
@@ -835,5 +1042,103 @@ mod tests {
         }
         assert!(ink > 100, "clouds should have a visible ink outline ({ink} dark px)");
         assert!(white > 300, "clouds should have a visible white fill ({white} light px)");
+    }
+
+    #[test]
+    fn compositor_uses_custom_sprite_for_custom_kind_and_falls_back_to_log() {
+        let (live, plate, mask) = scene(160, 120);
+        // 64x64 opaque bright-green upload.
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 220, 50, 255]);
+        }
+        let custom = SubstitutionSprite::from_image_rgba(64, 64, &rgba).unwrap();
+        assert_eq!(custom.kind, SubstitutionKind::Custom);
+
+        let mut fx = KawarimiEffect::new();
+        fx.set_kind(SubstitutionKind::Custom);
+        fx.trigger([0.5, 0.9], 0.62, 17);
+        fx.t = 0.6;
+        assert!(fx.active);
+        assert_eq!(fx.kind, SubstitutionKind::Custom);
+        let input = ComposeInput {
+            frame: &live,
+            mask: Some(&mask),
+            hands: &[],
+            seal: None,
+            clone_seal: None,
+            plate: Some(&plate),
+            fx: &fx,
+        };
+
+        // With a stored custom sprite, Custom draws it and never builds a procedural sprite.
+        let mut comp_custom = Compositor::new();
+        comp_custom.set_custom_sprite(Some(custom));
+        let mut out_custom = RgbFrame::new(160, 120);
+        comp_custom.compose(&input, &mut out_custom);
+        assert_eq!(comp_custom.sprite.kind, SubstitutionKind::Log, "custom kind must not rebuild a procedural sprite");
+
+        // Without a stored custom sprite, Custom falls back to the built-in log.
+        let mut comp_fallback = Compositor::new();
+        let mut out_fallback = RgbFrame::new(160, 120);
+        comp_fallback.compose(&input, &mut out_fallback);
+        assert_eq!(comp_fallback.sprite.kind, SubstitutionKind::Log);
+
+        let diff = out_custom
+            .data
+            .iter()
+            .zip(out_fallback.data.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff > 500, "custom render should differ from log fallback: {diff} differing bytes");
+
+        // The upload's green pixels appear around the anchor.
+        let ax = (fx.anchor[0] * 160.0) as i32;
+        let ay = (fx.anchor[1] * 120.0) as i32;
+        let mut green = 0;
+        for y in (ay - 52).max(0)..(ay + 1).min(120) {
+            for x in (ax - 36).max(0)..(ax + 36).min(160) {
+                let p = out_custom.get(x as usize, y as usize);
+                if p[1] > 170 && p[0] < 110 && p[2] < 120 && p[1] as i32 - p[0] as i32 > 90 {
+                    green += 1;
+                }
+            }
+        }
+        assert!(green > 200, "custom green upload should be drawn around the anchor: {green} px");
+
+        // Repeated frames are stable (no spurious rebuild / change).
+        let mut out_again = RgbFrame::new(160, 120);
+        comp_custom.compose(&input, &mut out_again);
+        assert_eq!(out_custom.data, out_again.data);
+        assert_eq!(comp_custom.sprite.kind, SubstitutionKind::Log);
+
+        // Clearing the custom sprite falls back to the log.
+        comp_custom.set_custom_sprite(None);
+        let mut out_cleared = RgbFrame::new(160, 120);
+        comp_custom.compose(&input, &mut out_cleared);
+        assert_eq!(out_cleared.data, out_fallback.data, "cleared custom sprite uses the built-in log");
+        assert_eq!(comp_custom.sprite.kind, SubstitutionKind::Log);
+
+        // A custom sprite stored on the compositor is ignored for built-in kinds.
+        let bytes = SubstitutionSprite::from_image_rgba(64, 64, &rgba).unwrap().to_rgba8();
+        let custom2 = SubstitutionSprite::from_canvas_rgba(384, 384, &bytes).unwrap();
+        let mut comp_builtin = Compositor::new();
+        comp_builtin.set_custom_sprite(Some(custom2));
+        let mut log_fx = KawarimiEffect::new();
+        log_fx.trigger([0.5, 0.9], 0.62, 17);
+        log_fx.t = 0.6;
+        let log_in = ComposeInput {
+            frame: &live,
+            mask: Some(&mask),
+            hands: &[],
+            seal: None,
+            clone_seal: None,
+            plate: Some(&plate),
+            fx: &log_fx,
+        };
+        let mut out_builtin = RgbFrame::new(160, 120);
+        comp_builtin.compose(&log_in, &mut out_builtin);
+        assert_eq!(out_builtin.data, out_fallback.data, "built-in kind must ignore the stored custom sprite");
+        assert_eq!(comp_builtin.sprite.kind, SubstitutionKind::Log);
     }
 }

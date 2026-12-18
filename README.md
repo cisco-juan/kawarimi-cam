@@ -3,12 +3,16 @@
 Aplicación de efectos de cámara creada con [Rune](https://github.com/anomalyco/rune), el framework
 nativo de interfaz en Rust de los creadores de OpenCode.
 
-La versión 0.1 incluye **un efecto: el Jutsu de Sustitución (変わり身の術)**.
+La versión 0.1 incluye **dos efectos: el Jutsu de Sustitución (変わり身の術)** y el **Jutsu de
+Clones de Sombra (影分身の術)**.
 
 > Forma un sello con la mano —dedos índice y medio extendidos y juntos, anular y meñique
 > flexionados— y mantenlo unos 0.35 s. Tras una nube de humo, un destello y una onda expansiva,
-> desapareces: un tronco de madera ocupa tu lugar y la cámara solo muestra la habitación detrás
-> de ti.
+> desapareces: un tronco de madera (o el objeto de sustitución elegido) ocupa tu lugar y la cámara
+> solo muestra la habitación detrás de ti.
+>
+> Cruza los dedos índice y medio de ambas manos formando una cruz (+) y mantenlos unos 0.4 s:
+> copias tuyas aparecen entre humo hasta llenar la pantalla y todo estalla en una nube.
 
 Todo se ejecuta en el dispositivo: la captura de cámara, los puntos de referencia de manos de
 MediaPipe, el recorte de personas con MODNet, el reconocedor de sellos, la placa de fondo y el
@@ -39,18 +43,26 @@ ruta) y con sus forks incluidos en el repositorio (`../../pc-agent/rune-upstream
 | Tecla | Acción |
 | --- | --- |
 | `Space` | Activar el efecto de sustitución ahora |
+| `C` | Invocar clones de sombra ahora |
 | `R` | Recapturar la placa de fondo (cuenta atrás de 3 s: sal del encuadre) |
 | `H` | Mostrar u ocultar la superposición del esqueleto de la mano |
 | `M` | Activar o desactivar el espejo de la cámara |
 | `,` | Abrir o cerrar el menú de ajustes |
-| `Esc` | Cerrar el menú de ajustes |
+| `Esc` | Abrir o cerrar el menú de ajustes |
 
 La barra lateral ofrece los mismos controles y además un selector de sensibilidad del sello
-(Fácil / Normal / Estricta). El botón Ajustes abre un menú de preferencias para el objeto de
-sustitución (Tronco / Barril / Caja / Roca / Muñeco de entrenamiento), el idioma de la interfaz
-(Español / English), el espejo, el esqueleto de la mano y la sensibilidad del sello; los cambios se
-guardan automáticamente en `$XDG_CONFIG_HOME/kawarimi-cam/settings.json` (o
-`~/.config/kawarimi-cam/settings.json`).
+(Fácil / Normal / Estricta). El botón Ajustes abre un menú de preferencias (con desplazamiento si el
+contenido no cabe en la ventana) para el objeto de sustitución (Tronco / Barril / Caja / Roca /
+Muñeco de entrenamiento / Imagen personalizada), el idioma de la interfaz (Español / English), el
+espejo, el esqueleto de la mano y la sensibilidad del sello; los cambios se guardan automáticamente
+en `$XDG_CONFIG_HOME/kawarimi-cam/settings.json` (o `~/.config/kawarimi-cam/settings.json`).
+
+La sexta opción, **Imagen personalizada**, permite elegir una imagen PNG o JPG desde el menú de
+ajustes con el selector nativo del sistema. La imagen se ajusta a un lienzo de 384×384 conservando
+su proporción y se usa como objeto de sustitución; su ruta absoluta se guarda en `settings.json`
+bajo la clave `"custom_image"` (junto con `"substitution_kind": "custom"`). La vista previa de la
+tarjeta y el botón «Quitar imagen» se actualizan al instante; si el archivo falta o no es una
+imagen válida se muestra el error en el menú y el efecto recurre al tronco como respaldo.
 
 ## Cómo funciona el efecto
 
@@ -63,7 +75,11 @@ guardan automáticamente en `$XDG_CONFIG_HOME/kawarimi-cam/settings.json` (o
    índice y medio extendidos, anular y meñique flexionados y los dos dedos extendidos *juntos*
    (brechas pequeñas entre puntas/DIP y dirección paralela). Un pestillo controla cuánto tiempo se
    mantiene el sello, se dispara una vez a los 0.35 s y solo se rearma cuando la mano se suelta.
-   Una señal de victoria con los dedos separados o una mano abierta puntúan cerca de 0.
+   Una señal de victoria con los dedos separados o una mano abierta puntúan cerca de 0. El
+   reconocedor de clones (`CloneSealTracker`) detecta además el sello de dos manos cruzadas en
+   forma de +: exige ambas manos con índice y medio extendidos y sus paquetes de dedos cruzados,
+   con un pestillo propio de 0.4 s; mientras ese sello está en juego, el sello de una sola mano
+   se suprime para que cada mitad de la cruz no dispare una sustitución.
 3. **Placa de fondo** (`background.rs`) — el efecto necesita la habitación sin ti. El modelo fija
    automáticamente un fotograma de escena vacía y, si la aplicación se inicia con tu figura ya en
    el encuadre, lanza una vez la cuenta atrás de 3 s de `Recapturar fondo`: sal del encuadre y el
@@ -79,17 +95,24 @@ guardan automáticamente en `$XDG_CONFIG_HOME/kawarimi-cam/settings.json` (o
    motas aisladas, se cierran los huecos y se expande unos píxeles con un borde suave difuminado
    (`Mask::cover_matte`) para que el cabello y los hombros desaparezcan sin artefactos.
 5. **Compositor Kawarimi** (`effect.rs`, `sprites.rs`) — mientras el efecto está activo (2.45 s),
-   la persona se reemplaza por la placa de fondo, un tronco con sombreado cel de estilo anime
-   (contorno de tinta, bandas planas de luz y sombra, anillos de crecimiento, emblema de hoja
-   tallado, hojas brillantes) aparece con un rebote elástico y nubes de humo con sombreado cel,
-   rayos de impacto, hojas, destellos, anillos de onda expansiva, un destello blanco y una breve
-   sacudida de cámara refuerzan la sustitución. Al final, el tronco desaparece en una segunda nube
-   de humo y la persona vuelve a aparecer con un fundido. No se incluye ningún recurso de mapa de
-   bits: el sprite del tronco y todos los efectos se dibujan al inicio a partir de formas de
-   distancia con signo.
-6. **Interfaz de Rune** (`crates/kawarimi-app/src/ui.rs`) — `NativeSurface` muestra los
-   fotogramas BGRA compuestos que empuja el hilo de trabajo; la barra lateral muestra el efecto
-   activo, la placa de fondo limpia (miniatura + cobertura) y los controles.
+   la persona se reemplaza por la placa de fondo, el objeto de sustitución con sombreado cel de
+   estilo anime (contorno de tinta, bandas planas de luz y sombra, anillos de crecimiento, emblema
+   de hoja tallado, hojas brillantes) aparece con un rebote elástico y nubes de humo con
+   sombreado cel, rayos de impacto, hojas, destellos, anillos de onda expansiva, un destello blanco
+   y una breve sacudida de cámara refuerzan la sustitución. Al final, el objeto desaparece en una
+   segunda nube de humo y la persona vuelve a aparecer con un fundido. Los cinco objetos
+   integrados (Tronco, Barril, Caja, Roca, Muñeco de entrenamiento) se dibujan al inicio a partir
+   de formas de distancia con signo; la Imagen personalizada se carga con `image` y se ajusta al
+   mismo lienzo 384×384 (`crates/kawarimi-app/src/custom_image.rs`).
+6. **Efecto de clones de sombra** (`clones.rs`) — el sello de dos manos dispara una línea de
+   tiempo de 3.6 s: recortes de la persona aparecen uno tras otro en una grilla de 3×3 con
+   pequeños estallidos de humo cel hasta llenar la pantalla, y luego todo estalla en una nube
+   gigante que revela de nuevo la cámara en vivo. El botón «Invocar clones de sombra» y la tecla
+   `C` permiten probar el efecto al instante.
+7. **Interfaz de Rune** (`crates/kawarimi-app/src/ui.rs`) — `NativeSurface` muestra los
+   fotogramas BGRA compuestos que empuja el hilo de trabajo; la barra lateral muestra los dos
+   efectos (sustitución y clones), la placa de fondo limpia (miniatura + cobertura) y los
+   controles.
 
 ## Escenas sin interfaz (herramientas de Rune)
 
@@ -97,18 +120,20 @@ Las compilaciones de depuración incluyen la CLI sin interfaz de Rune:
 
 ```bash
 cargo run -p kawarimi-cam -- --list-scenes
-# live, seal, kawarimi, setup
+# live, seal, kawarimi, setup, clones
 
 cargo run -p kawarimi-cam -- --scene seal --snap /tmp/seal.png --scale 2
 cargo run -p kawarimi-cam -- --scene kawarimi --snap /tmp/kawarimi.png --scale 2
+cargo run -p kawarimi-cam -- --scene clones --snap /tmp/clones.png --scale 2
 ```
 
 | Escena | Qué muestra |
 | --- | --- |
 | `live` | mano abierta, esqueleto cian, placa limpia fijada, efecto listo |
 | `seal` | sello de dos dedos juntos, esqueleto ámbar, anillo y medidor al 68% de mantenimiento |
-| `kawarimi` | efecto en t = 0.58 s: persona reemplazada por la habitación, tronco cel + nubes de humo + hojas |
+| `kawarimi` | efecto en t = 0.58 s: persona reemplazada por la habitación, objeto cel + nubes de humo + hojas |
 | `setup` | superposición de cuenta atrás de recaptura ("sal del encuadre") antes de fijar una placa |
+| `clones` | efecto de clones en t = 2.3 s: pantalla llena de copias entre humo, banner KAGE BUNSHIN! |
 
 Los fotogramas provienen de una escena de demostración procedural determinista
 (`crates/kawarimi-core/src/demo.rs`) compuesta con el puntuador de gestos y el compositor reales.
@@ -182,10 +207,11 @@ kawarimi-cam/
     │   ├── src/hand.rs            landmarks, connections
     │   ├── src/models.rs          ORT hand pipeline (palm + landmark) & MODNet
     │   ├── src/matte.rs           latest-wins MODNet matte thread
-    │   ├── src/gesture.rs         two-finger seal score + latch tracker
+    │   ├── src/gesture.rs         two-finger seal + two-hand clone seal trackers
     │   ├── src/background.rs      clean plate capture + push-pull/surface inpainting
-    │   ├── src/effect.rs          substitution timeline, particles, compositor, overlays
-    │   ├── src/sprites.rs         procedural substitution-log sprite
+    │   ├── src/effect.rs          substitution timeline, compositor, overlays
+    │   ├── src/clones.rs          shadow-clones timeline (3×3 copies + smoke burst)
+    │   ├── src/sprites.rs         procedural substitution sprites + custom image fitting
     │   ├── src/camera.rs          nokhwa webcam feed
     │   ├── src/demo.rs            procedural room + ninja + demo hand
     │   ├── src/demo_runtime.rs    animated --demo feed
@@ -194,6 +220,9 @@ kawarimi-cam/
     └── kawarimi-app/              Rune desktop app
         ├── src/main.rs            CLI, app wiring, --analyze, --probe-image
         ├── src/state.rs           UI state, HUD snapshot, lock-free controls
+        ├── src/custom_image.rs    PNG/JPG upload loader → fitted 384×384 sprite
+        ├── src/settings.rs        persisted preferences (JSON, incl. custom_image)
+        ├── src/i18n.rs            Spanish / English UI strings
         ├── src/scenes.rs          headless scene frames + HUD
         ├── src/worker.rs          camera/demo worker → NativeSurface + HUD
         └── src/ui.rs              Rune view (stage, HUD, sidebar)

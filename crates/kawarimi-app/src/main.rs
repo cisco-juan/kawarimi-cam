@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod custom_image;
 mod scenes;
 mod settings;
 mod state;
@@ -47,14 +48,15 @@ OPCIONES DE LA APP:
 
 TECLAS (ventana):
     Space                  Activa el efecto de sustitución ahora
+    C                      Invoca clones de sombra ahora
     R                      Recaptura la placa de fondo (cuenta atrás de 3 s)
     H                      Muestra u oculta la superposición del esqueleto de la mano
     M                      Activa o desactiva el espejo de la cámara
     ,                      Abre o cierra el menú de ajustes
-    Esc                    Cierra el menú de ajustes
+    Esc                    Abre o cierra el menú de ajustes
 
 OPCIONES SIN INTERFAZ DE RUNE (compilaciones de depuración):
-    --scene <live|seal|kawarimi|setup>
+    --scene <live|seal|kawarimi|setup|clones>
     --snap <PNG> [--at <SECONDS>] [--scale <N>] [--tree <JSON>] [--list-scenes]
 ";
 
@@ -150,14 +152,34 @@ fn main() {
 
     // Load persisted preferences before creating State/Controls so they apply from the first frame.
     let settings = Settings::load();
+    let mut custom_fitted: Option<Vec<u8>> = None;
+    let mut custom_pixels: Option<Pixels> = None;
+    let mut custom_error: Option<String> = None;
+    if let Some(path) = settings.custom_image.as_deref() {
+        match custom_image::load_fitted(std::path::Path::new(path)) {
+            Ok((fitted, pixels)) => {
+                custom_fitted = Some(fitted);
+                custom_pixels = Some(pixels);
+            }
+            Err(e) => {
+                custom_error = Some(i18n::custom_image_load_failed(settings.language, &e));
+            }
+        }
+    }
     let controls = Arc::new(Controls::new(&settings));
-    let kind_pixels: Vec<Pixels> = SubstitutionKind::ALL
+    if let Some(fitted) = &custom_fitted {
+        controls.set_custom_sprite(Some(fitted.clone()));
+    }
+    let mut kind_pixels: Vec<Pixels> = SubstitutionKind::ALL
         .iter()
         .map(|kind| {
             let sprite = SubstitutionSprite::build_kind(*kind);
             Pixels::from_rgba(sprite.width, sprite.height, sprite.to_rgba8())
         })
         .collect();
+    if let Some(pixels) = custom_pixels {
+        kind_pixels[SubstitutionKind::Custom.index() as usize] = pixels;
+    }
     let surface = NativeSurface::new();
     let controls_for_init = controls.clone();
 
@@ -166,6 +188,7 @@ fn main() {
         ("seal", |s| apply_scene(s, SceneKind::Seal)),
         ("kawarimi", |s| apply_scene(s, SceneKind::Kawarimi)),
         ("setup", |s| apply_scene(s, SceneKind::Setup)),
+        ("clones", |s| apply_scene(s, SceneKind::Clones)),
     ];
 
     let mut spec = AppSpec::<State> {
@@ -199,6 +222,8 @@ fn main() {
         settings,
         settings_open: false,
         kind_pixels,
+        custom_fitted,
+        custom_error,
         plate_thumb: Pixels::new(),
         plate_thumb_serial: 0,
         scene: None,
@@ -233,7 +258,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
     if is_static {
         s.surface.set_waker(waker);
         let kind = s.scene.unwrap_or(SceneKind::Live);
-        let frame = scenes::demo_scene_frame(kind, s.settings.substitution_kind);
+        let frame = scenes::demo_scene_frame(kind, s.settings.substitution_kind, s.custom_fitted.as_deref());
         push_frame(&s.surface, &frame, 1);
         if s.hud.plate_locked {
             s.plate_thumb = Pixels::from_rgba(160, 120, scenes::demo_plate_thumb());
@@ -262,17 +287,18 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if s.headless || s.scene.is_some() {
         return false;
     }
-    // The settings modal is a light keyboard mode: `,` toggles it and Esc closes it.
+    // The settings modal is a light keyboard mode: `,` toggles it and Esc opens or closes it.
     if let Key::Text(t) = &ev.key {
         if t == "," {
             s.settings_open = !s.settings_open;
             return true;
         }
     }
+    if matches!(&ev.key, Key::Escape) {
+        s.settings_open = !s.settings_open;
+        return true;
+    }
     if s.settings_open {
-        if matches!(&ev.key, Key::Escape) {
-            s.settings_open = false;
-        }
         return true;
     }
     if s.hud.cam_error.is_some() && s.hud.model_error.is_some() {
@@ -281,6 +307,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Text(t) if t == " " => {
             s.controls.trigger.store(true, Ordering::Relaxed);
+            true
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("c") => {
+            s.controls.trigger_clones.store(true, Ordering::Relaxed);
             true
         }
         Key::Text(t) if t.eq_ignore_ascii_case("r") => {
@@ -453,6 +483,7 @@ fn run_capture(dir: &str, camera_index: u32, demo: bool, seconds: f32) -> i32 {
         sensitivity: Sensitivity::Normal,
         substitution_kind: SubstitutionKind::Log,
         max_hands: 2,
+        custom_sprite: None,
     };
     let start = Instant::now();
     let mut last = start;

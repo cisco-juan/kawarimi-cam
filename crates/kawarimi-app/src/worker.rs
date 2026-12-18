@@ -155,9 +155,13 @@ fn run_camera(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Co
                 sensitivity: Sensitivity::from_u8(controls.sensitivity.load(Ordering::Relaxed)),
                 substitution_kind: SubstitutionKind::from_u8(controls.substitution_kind.load(Ordering::Relaxed)),
                 max_hands: 2,
+                custom_sprite: controls.custom_sprite_snapshot(),
             };
             if controls.trigger.swap(false, Ordering::Relaxed) {
                 engine.request_trigger();
+            }
+            if controls.trigger_clones.swap(false, Ordering::Relaxed) {
+                engine.request_clone_trigger();
             }
             let out = engine.process(frame, dt, &opts);
             pusher.push(&out.frame);
@@ -176,8 +180,10 @@ fn run_camera(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Co
             }
             let important = out.triggered
                 || hud.effect_active != out.effect_active
+                || hud.effect_clones != out.effect_clones
                 || hud.plate_locked != out.plate_locked
                 || hud.sealing != out.seal.sealing
+                || hud.clone_sealing != out.clone_seal.sealing
                 || hud.countdown.is_some() != out.countdown.is_some()
                 || hud.cam_error.is_some();
             if important || last_pub.elapsed() >= Duration::from_millis(80) {
@@ -189,7 +195,11 @@ fn run_camera(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Co
                 hud.seal_score = out.seal.score;
                 hud.sealing = out.seal.sealing;
                 hud.seal_progress = out.seal.progress;
+                hud.clone_sealing = out.clone_seal.sealing;
+                hud.clone_progress = out.clone_seal.progress;
+                hud.clone_score = out.clone_seal.score;
                 hud.effect_active = out.effect_active;
+                hud.effect_clones = out.effect_clones;
                 hud.effect_t = out.effect_t;
                 hud.plate_locked = out.plate_locked;
                 hud.plate_clean = out.plate_clean;
@@ -237,6 +247,10 @@ fn run_demo(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Cont
         if controls.trigger.swap(false, Ordering::Relaxed) {
             runtime.trigger_now();
         }
+        if controls.trigger_clones.swap(false, Ordering::Relaxed) {
+            runtime.trigger_clones_now();
+        }
+        runtime.set_custom_sprite(controls.custom_sprite_snapshot());
         runtime.show_skeleton(controls.show_skeleton.load(Ordering::Relaxed));
         runtime.set_kind(SubstitutionKind::from_u8(controls.substitution_kind.load(Ordering::Relaxed)));
 
@@ -251,14 +265,23 @@ fn run_demo(handle: AppHandle<State>, surface: NativeSurface, controls: Arc<Cont
         if out.triggered {
             trigger_serial = trigger_serial.wrapping_add(1);
         }
-        let important = out.triggered || hud.effect_active != out.effect_active || hud.sealing != out.seal.sealing || hud.countdown.is_some() != out.countdown.is_some();
+        let important = out.triggered
+            || hud.effect_active != out.effect_active
+            || hud.effect_clones != out.effect_clones
+            || hud.sealing != out.seal.sealing
+            || hud.clone_sealing != out.clone_seal.sealing
+            || hud.countdown.is_some() != out.countdown.is_some();
         if important || last_pub.elapsed() >= Duration::from_millis(80) {
             last_pub = Instant::now();
             hud.hands = out.hands.len();
             hud.seal_score = out.seal.score;
             hud.sealing = out.seal.sealing;
             hud.seal_progress = out.seal.progress;
+            hud.clone_sealing = out.clone_seal.sealing;
+            hud.clone_progress = out.clone_seal.progress;
+            hud.clone_score = out.clone_seal.score;
             hud.effect_active = out.effect_active;
+            hud.effect_clones = out.effect_clones;
             hud.effect_t = out.effect_t;
             hud.plate_locked = out.plate_ok;
             hud.plate_clean = true;

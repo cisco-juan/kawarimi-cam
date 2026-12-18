@@ -10,6 +10,7 @@ pub mod camera;
 pub mod background;
 pub mod sprites;
 pub mod effect;
+mod clones;
 pub mod demo;
 pub mod engine;
 pub mod demo_runtime;

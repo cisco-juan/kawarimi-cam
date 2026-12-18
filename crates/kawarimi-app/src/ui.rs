@@ -7,8 +7,8 @@ use kawarimi_core::engine::Sensitivity;
 use kawarimi_core::sprites::SubstitutionKind;
 use rune::tok::motion;
 use rune::{
-    canvas, col, el, row, text, Color, Cx, El, Family, Gradient, LineCap, Shape, SurfaceFit,
-    TextStyle,
+    canvas, col, el, row, text, Color, Cx, El, Family, FileDialogOptions, Gradient, LineCap,
+    ScrollSpec, Shape, SurfaceFit, TextStyle, Tx,
 };
 
 use crate::i18n;
@@ -80,6 +80,10 @@ const SEAL_FINGER_R: &str = "M14.9 2.2 C13.65 2.2 12.7 3.15 12.7 4.4 V13.6 C12.7
 const SEAL_KNUCKLES: &str = "M6.2 18.8 C8.5 21.4 15.5 21.4 17.8 18.8";
 const REFRESH_ARC: &str = "M13.4 8 A5.4 5.4 0 1 1 11.8 4.2";
 const REFRESH_HEAD: &str = "M12.1 1.6 L12.1 4.6 L9.1 4.6";
+const CLONE_BACK_HEAD: &str = "M16.4 3.2 C17.7 3.2 18.7 4.3 18.7 5.6 C18.7 6.9 17.7 8 16.4 8";
+const CLONE_BACK_BODY: &str = "M19.6 13.2 C21.2 14.1 22 15.8 22 17.9";
+const CLONE_FRONT_HEAD: &str = "M8.8 4 C6.8 4 5.2 5.6 5.2 7.6 C5.2 9.6 6.8 11.2 8.8 11.2 C10.8 11.2 12.4 9.6 12.4 7.6 C12.4 5.6 10.8 4 8.8 4 Z";
+const CLONE_FRONT_BODY: &str = "M3 20.2 C3 16.4 5.5 13.8 8.8 13.8 C12.1 13.8 14.6 16.4 14.6 20.2 C14.6 20.7 14.2 21.1 13.7 21.1 H3.9 C3.4 21.1 3 20.7 3 20.2 Z";
 
 fn swirl_shape(color: Color) -> Shape {
     Shape::new().stroke_svg(SWIRL_ARC, 2.5, LineCap::Round, color).fill_svg(SWIRL_LEAF, color).view_box(24.0, 24.0)
@@ -90,6 +94,16 @@ fn seal_shape(color: Color) -> Shape {
         .fill_svg(SEAL_FINGER_L, color)
         .fill_svg(SEAL_FINGER_R, color)
         .stroke_svg(SEAL_KNUCKLES, 2.0, LineCap::Round, color)
+        .view_box(24.0, 24.0)
+}
+
+/// Twin-figure glyph for the shadow-clones effect (one filled front figure, one outlined behind).
+fn clone_shape(color: Color) -> Shape {
+    Shape::new()
+        .stroke_svg(CLONE_BACK_HEAD, 1.6, LineCap::Round, color)
+        .stroke_svg(CLONE_BACK_BODY, 1.6, LineCap::Round, color)
+        .fill_svg(CLONE_FRONT_HEAD, color)
+        .fill_svg(CLONE_FRONT_BODY, color)
         .view_box(24.0, 24.0)
 }
 
@@ -175,7 +189,33 @@ fn toggle_switch(key: &str, on: bool, label: &'static str, toggle: fn(&mut State
 }
 
 fn panel_card(key: &str) -> El {
-    col().key(key).w_full().padding(14.0).gap(8.0).radius(18.0).fill(PANEL).border(1.0, BORDER)
+    col().key(key).w_full().padding(10.0).gap(5.0).radius(18.0).fill(PANEL).border(1.0, BORDER)
+}
+
+fn status_pill_compact(label: &str, color: Color) -> El {
+    row()
+        .center_y()
+        .gap(4.0)
+        .px(7.0)
+        .h(18.0)
+        .radius(9.0)
+        .fill(color.alpha(0.15))
+        .border(1.0, color.alpha(0.35))
+        .child(el().size(5.0, 5.0).radius(2.5).fill(color))
+        .child(text(label).font(mono(8.0, 700.0, 1.0)).color(color))
+}
+
+/// Shorten a long path to `max_chars` characters with a middle ellipsis.
+fn truncate_path(path: &str, max_chars: usize) -> String {
+    let count = path.chars().count();
+    if count <= max_chars {
+        return path.to_string();
+    }
+    let head_len = max_chars / 2;
+    let tail_len = max_chars.saturating_sub(head_len + 1);
+    let head: String = path.chars().take(head_len).collect();
+    let tail: String = path.chars().skip(count - tail_len).collect();
+    format!("{head}…{tail}")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -268,40 +308,78 @@ fn stage(s: &State) -> El {
     );
     stage = stage.child(top);
 
-    // Bottom-left gesture hint (hidden while the effect is casting).
-    if !hud.effect_active && !hud.sealing && hud.cam_error.is_none() {
-        let hint_color = TEXT;
+    // Bottom-left gesture hint: both seals, hidden while casting or holding a seal.
+    if !hud.effect_active && !hud.sealing && !hud.clone_sealing && hud.cam_error.is_none() {
         let hint = row()
             .key("hint")
-            .absolute(18.0, STAGE_H - 18.0 - 58.0)
-            .h(58.0)
+            .absolute(18.0, STAGE_H - 18.0 - 86.0)
+            .h(86.0)
             .center_y()
             .gap(11.0)
             .pl(10.0)
-            .pr(16.0)
+            .pr(14.0)
             .radius(16.0)
             .fill(rgba(8, 10, 15, 0.70))
-            .border(1.0, if hud.sealing { AMBER.alpha(0.55) } else { rgba(255, 255, 255, 0.12) })
+            .border(1.0, rgba(255, 255, 255, 0.12))
             .backdrop_blur(16.0)
             .child(
                 el()
                     .size(36.0, 36.0)
                     .radius(11.0)
-                    .fill(if hud.sealing { AMBER.alpha(0.22) } else { rgba(255, 178, 36, 0.14) })
+                    .fill(rgba(255, 178, 36, 0.14))
                     .border(1.0, AMBER.alpha(0.35))
                     .center()
                     .child(canvas(seal_shape(AMBER)).key("hint-seal-icon").size(20.0, 20.0)),
             )
             .child(
-                col().gap(2.0).child(overline(strs.hand_seal_overline, AMBER)).child(
-                    text(strs.hand_seal_hint).font(body(12.5, 500.0)).color(hint_color),
-                ),
+                col().gap(5.0)
+                    .child(
+                        col().gap(1.0)
+                            .child(overline(strs.hand_seal_overline, AMBER))
+                            .child(text(strs.hand_seal_hint).font(body(12.0, 500.0)).color(TEXT)),
+                    )
+                    .child(
+                        col().gap(1.0)
+                            .child(overline(strs.clone_seal_overline, AMBER))
+                            .child(text(strs.clone_seal_hint).font(body(12.0, 500.0)).color(TEXT)),
+                    ),
             );
         stage = stage.child(hint);
     }
 
-    // Seal progress meter (bottom-right) while a seal is being held.
-    if hud.sealing && !hud.effect_active && hud.cam_error.is_none() {
+    // Seal progress meter (bottom-right) while a single-hand or clone seal is being held.
+    let clone_meter = hud.clone_sealing && !hud.effect_active && hud.cam_error.is_none();
+    let sub_meter = hud.sealing && !hud.effect_active && hud.cam_error.is_none();
+    if clone_meter {
+        let progress = hud.clone_progress.clamp(0.0, 1.0);
+        let bar_w = 300.0f32;
+        let pct = (progress * 100.0).round() as u32;
+        let seal_label = if progress >= 0.999 { strs.clone_seal_locked } else { strs.clone_seal_hold };
+        let meter = col()
+            .key("clone-seal-meter")
+            .absolute(STAGE_W - 18.0 - 340.0, STAGE_H - 18.0 - 86.0)
+            .size(340.0, 86.0)
+            .padding(12.0)
+            .gap(5.0)
+            .radius(16.0)
+            .fill(rgba(8, 10, 15, 0.74))
+            .border(1.0, AMBER.alpha(0.45))
+            .backdrop_blur(16.0)
+            .child(
+                row().w_full().center_y().gap(8.0)
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(AMBER))
+                    .child(overline(strs.clone_meter_overline, AMBER))
+                    .child(el().grow(1.0))
+                    .child(text(format!("{pct}%")).font(mono(11.0, 700.0, 0.6)).color(TEXT)),
+            )
+            .child(text(seal_label).font(mono(9.0, 700.0, 0.8)).color(AMBER))
+            .child(
+                el().key("clone-seal-bar").w(bar_w).h(8.0).radius(4.0).fill(rgba(255, 255, 255, 0.10)).child(
+                    el().key("clone-seal-fill").h(8.0).w((bar_w * progress).max(8.0)).radius(4.0).linear_gradient(0.0, [(0.0, ORANGE), (1.0, AMBER)]),
+                ),
+            );
+        stage = stage.child(meter);
+    } else if sub_meter {
         let progress = hud.seal_progress.clamp(0.0, 1.0);
         let bar_w = 300.0f32;
         let pct = (progress * 100.0).round() as u32;
@@ -348,18 +426,22 @@ fn stage(s: &State) -> El {
         stage = stage.child(overlay);
     }
 
-    // "KAWARIMI!" banner while the substitution plays.
+    // "KAWARIMI!" / "KAGE BUNSHIN!" banner while an effect plays.
     if hud.effect_active {
-        let banner_sub = i18n::banner_subtitle(lang, s.settings.substitution_kind);
+        let (jp_title, main_title, banner_sub) = if hud.effect_clones {
+            ("影分身の術", "KAGE BUNSHIN!", strs.clone_banner_subtitle.to_string())
+        } else {
+            ("変わり身の術", "KAWARIMI!", i18n::banner_subtitle(lang, s.settings.substitution_kind))
+        };
         let banner = col()
             .key("banner")
             .absolute(0.0, 108.0)
             .w_full()
             .center()
             .gap(2.0)
-            .child(text("変わり身の術").font(cjk(15.0, 700.0, 7.0)).color(AMBER).text_shadow(0.0, 2.0, 8.0, rgba(0, 0, 0, 0.75)))
+            .child(text(jp_title).font(cjk(15.0, 700.0, 7.0)).color(AMBER).text_shadow(0.0, 2.0, 8.0, rgba(0, 0, 0, 0.75)))
             .child(
-                text("KAWARIMI!")
+                text(main_title)
                     .font(display(86.0, 900.0, -1.5))
                     .text_gradient(Gradient::linear(3.6, [(0.0, Color { r: 1.0, g: 0.86, b: 0.5, a: 1.0 }), (1.0, ORANGE)]))
                     .text_shadow(0.0, 6.0, 0.0, rgba(30, 12, 0, 0.85))
@@ -513,7 +595,7 @@ fn sidebar(s: &State) -> El {
         .key("sidebar")
         .w(SIDEBAR_W)
         .h_full()
-        .gap(10.0)
+        .gap(6.0)
         .child(brand_block(s))
         .child(effect_card(s))
         .child(plate_card(s))
@@ -553,18 +635,18 @@ fn brand_block(s: &State) -> El {
     row()
         .key("brand")
         .w_full()
-        .gap(12.0)
+        .gap(10.0)
         .center_y()
-        .py(4.0)
-        .child(logo_mark(46.0))
+        .py(2.0)
+        .child(logo_mark(40.0))
         .child(
             col().gap(2.0).child(
-                text("KAWARIMI CAM").font(display(22.0, 800.0, 0.3)).color(TEXT),
+                text("KAWARIMI CAM").font(display(19.0, 800.0, 0.3)).color(TEXT),
             ).child(
                 row().gap(8.0).center_y()
-                    .child(text(strs.brand_subtitle).font(mono(9.5, 700.0, 1.8)).color(AMBER))
+                    .child(text(strs.brand_subtitle).font(mono(8.8, 700.0, 1.6)).color(AMBER))
                     .child(el().grow(1.0))
-                    .child(text("変わり身").font(cjk(12.0, 600.0, 1.5)).color(MUTED)),
+                    .child(text("変わり身").font(cjk(11.0, 600.0, 1.4)).color(MUTED)),
             ),
         )
 }
@@ -574,22 +656,39 @@ fn effect_card(s: &State) -> El {
     let lang = s.settings.language;
     let strs = i18n::strings(lang);
     let kind = s.settings.substitution_kind;
-    let (status_label, status_color) = if hud.effect_active {
+    let clone_active = hud.effect_active && hud.effect_clones;
+    let sub_active = hud.effect_active && !hud.effect_clones;
+    let (status_label, status_color) = if clone_active {
+        (strs.clone_status_active, AMBER)
+    } else if sub_active {
         (strs.status_casting, AMBER)
-    } else if hud.sealing {
+    } else if hud.sealing && !hud.clone_sealing {
         (strs.status_sealing, AMBER)
     } else {
         (strs.status_armed, GREEN)
     };
     let kind_icon = el()
         .key("effect-icon")
-        .size(72.0, 72.0)
-        .radius(14.0)
+        .size(54.0, 54.0)
+        .radius(12.0)
         .fill(PANEL_2)
         .border(1.0, BORDER)
         .center()
-        .child(el().key("effect-pixels").size(62.0, 62.0).pixels_fit(&s.kind_pixels[kind.index() as usize], SurfaceFit::Fit));
+        .child(el().key("effect-pixels").size(46.0, 46.0).pixels_fit(&s.kind_pixels[kind.index() as usize], SurfaceFit::Fit));
     let kind_desc = i18n::effect_desc(lang, kind);
+    let clone_chip = status_pill_compact(
+        if clone_active { strs.clone_status_active } else { strs.clone_status_armed },
+        if clone_active { AMBER } else { GREEN },
+    )
+    .key("clone-status-chip");
+    let clone_icon = el()
+        .key("clone-icon")
+        .size(42.0, 42.0)
+        .radius(11.0)
+        .fill(if clone_active { AMBER.alpha(0.18) } else { PANEL })
+        .border(1.0, if clone_active { AMBER.alpha(0.55) } else { BORDER })
+        .center()
+        .child(canvas(clone_shape(if clone_active { AMBER } else { MUTED })).key("clone-glyph").size(23.0, 23.0));
 
     panel_card("effect-card")
         .child(
@@ -599,23 +698,49 @@ fn effect_card(s: &State) -> El {
                 .child(status_pill(status_label, status_color)),
         )
         .child(
-            row().w_full().gap(12.0).center_y()
+            row().w_full().gap(10.0).center_y()
                 .child(
                     col().gap(2.0).grow(1.0).min_w(0.0)
-                        .child(row().gap(6.0).center_y().child(text("01").font(mono(10.0, 700.0, 1.2)).color(AMBER)).child(el().w(18.0).h(1.0).fill(AMBER.alpha(0.55))).child(text("変わり身の術").font(cjk(10.5, 600.0, 1.5)).color(MUTED)))
-                        .child(text(strs.effect_title).font(display(20.0, 750.0, 0.0)).color(TEXT))
-                        .child(text(kind_desc).font(body(12.0, 450.0).lh(17.0)).color(MUTED).w_full().wrap()),
+                        .child(
+                            row().gap(5.0).center_y()
+                                .child(text("01").font(mono(9.5, 700.0, 1.1)).color(AMBER))
+                                .child(el().w(14.0).h(1.0).fill(AMBER.alpha(0.55)))
+                                .child(text("変わり身の術").font(cjk(9.8, 600.0, 1.3)).color(MUTED)),
+                        )
+                        .child(text(strs.effect_title).font(display(17.5, 750.0, 0.0)).color(TEXT))
+                        .child(text(kind_desc).font(body(10.8, 450.0).lh(14.5)).color(MUTED).w_full().wrap()),
                 )
                 .child(kind_icon),
         )
         .child(
-            row().w_full().center_y().gap(6.0)
-                .child(text(strs.step_seal).font(mono(8.5, 700.0, 1.4)).color(FAINT))
-                .child(el().w(10.0).h(1.0).fill(BORDER))
-                .child(text(strs.step_hold).font(mono(8.5, 700.0, 1.0)).color(FAINT))
-                .child(el().w(10.0).h(1.0).fill(BORDER))
-                .child(text(strs.step_poof).font(mono(8.5, 700.0, 1.4)).color(FAINT))
+            row().w_full().center_y().gap(5.0)
+                .child(text(strs.step_seal).font(mono(8.0, 700.0, 1.3)).color(FAINT))
+                .child(el().w(9.0).h(1.0).fill(BORDER))
+                .child(text(strs.step_hold).font(mono(8.0, 700.0, 1.0)).color(FAINT))
+                .child(el().w(9.0).h(1.0).fill(BORDER))
+                .child(text(strs.step_poof).font(mono(8.0, 700.0, 1.3)).color(FAINT))
                 .child(el().grow(1.0)),
+        )
+        .child(
+            row()
+                .key("clone-entry")
+                .w_full()
+                .gap(9.0)
+                .center_y()
+                .child(clone_icon)
+                .child(
+                    col().gap(2.0).grow(1.0).min_w(0.0)
+                        .child(
+                            row().w_full().center_y().gap(5.0)
+                                .child(text("02").font(mono(9.5, 700.0, 1.1)).color(AMBER))
+                                .child(el().w(12.0).h(1.0).fill(AMBER.alpha(0.55)))
+                                .child(text("影分身の術").font(cjk(9.5, 600.0, 1.2)).color(MUTED))
+                                .child(el().grow(1.0))
+                                .child(clone_chip),
+                        )
+                        .child(text(strs.clone_effect_title).font(display(15.5, 750.0, 0.0)).color(if clone_active { AMBER } else { TEXT }))
+                        .child(text(strs.clone_effect_desc).font(body(10.4, 450.0).lh(13.8)).color(MUTED).w_full().wrap()),
+                ),
         )
 }
 
@@ -634,15 +759,15 @@ fn plate_card(s: &State) -> El {
     };
 
     let thumb_inner: El = if s.plate_thumb_serial > 0 {
-        el().key("plate-thumb").size(104.0, 78.0).pixels_fit(&s.plate_thumb, SurfaceFit::Fill)
+        el().key("plate-thumb").size(92.0, 68.0).pixels_fit(&s.plate_thumb, SurfaceFit::Fill)
     } else {
-        col().key("plate-empty").size(104.0, 78.0).center().gap(2.0)
-            .child(canvas(swirl_shape(FAINT)).size(20.0, 20.0))
-            .child(text(strs.plate_none).font(mono(8.0, 700.0, 1.2)).color(FAINT))
+        col().key("plate-empty").size(92.0, 68.0).center().gap(2.0)
+            .child(canvas(swirl_shape(FAINT)).size(18.0, 18.0))
+            .child(text(strs.plate_none).font(mono(7.5, 700.0, 1.1)).color(FAINT))
     };
     let thumb = el()
         .key("plate-thumb-box")
-        .size(104.0, 78.0)
+        .size(92.0, 68.0)
         .radius(10.0)
         .fill(PANEL_2)
         .border(1.0, BORDER)
@@ -679,12 +804,12 @@ fn plate_card(s: &State) -> El {
                 .child(row().center_y().gap(5.0).child(el().size(6.0, 6.0).radius(3.0).fill(state_color)).child(text(state_label).font(mono(9.0, 700.0, 1.1)).color(state_color))),
         )
         .child(
-            row().w_full().gap(12.0).center_y()
+            row().w_full().gap(10.0).center_y()
                 .child(thumb)
                 .child(
-                    col().gap(4.0).grow(1.0).min_w(0.0)
-                        .child(text(title).font(body(13.5, 650.0)).color(TEXT).w_full())
-                        .child(text(desc).font(body(11.5, 450.0).lh(16.0)).color(MUTED).w_full().wrap())
+                    col().gap(3.0).grow(1.0).min_w(0.0)
+                        .child(text(title).font(body(13.0, 650.0)).color(TEXT).w_full())
+                        .child(text(desc).font(body(10.8, 450.0).lh(14.2)).color(MUTED).w_full().wrap())
                         .child(
                             row().center_y().gap(7.0).mt(2.0)
                                 .child(el().w(cov_w * 0.62).h(5.0).radius(2.5).fill(rgba(255, 255, 255, 0.09)).child(el().h(5.0).w((cov_w * 0.62 * cov).max(3.0)).radius(2.5).fill(if hud.plate_clean { GREEN } else { AMBER })))
@@ -698,7 +823,7 @@ fn plate_card(s: &State) -> El {
                     el()
                         .key("recapture-btn")
                         .grow(1.0)
-                        .h(36.0)
+                        .h(34.0)
                         .center_y()
                         .gap(8.0)
                         .px(12.0)
@@ -774,17 +899,17 @@ fn controls_card(s: &State) -> El {
         .child(row().w_full().center_y().child(overline(strs.controls_overline, FAINT)))
         .child(
             row().w_full().center_y().gap(10.0)
-                .child(col().gap(1.0).grow(1.0).child(text(strs.skeleton_title).font(body(13.0, 600.0)).color(TEXT)).child(text(strs.skeleton_sub).font(body(11.0, 450.0)).color(MUTED)))
+                .child(col().gap(1.0).grow(1.0).min_w(0.0).child(text(strs.skeleton_title).font(body(12.5, 600.0)).color(TEXT)).child(text(strs.skeleton_sub).font(body(10.5, 450.0)).color(MUTED)))
                 .child(toggle_switch("sw-skeleton", s.settings.show_skeleton, strs.skeleton_toggle_a11y, toggle_skeleton)),
         )
         .child(
             row().w_full().center_y().gap(10.0)
-                .child(col().gap(1.0).grow(1.0).child(text(strs.mirror_title).font(body(13.0, 600.0)).color(TEXT)).child(text(strs.mirror_sub).font(body(11.0, 450.0)).color(MUTED)))
+                .child(col().gap(1.0).grow(1.0).min_w(0.0).child(text(strs.mirror_title).font(body(12.5, 600.0)).color(TEXT)).child(text(strs.mirror_sub).font(body(10.5, 450.0)).color(MUTED)))
                 .child(toggle_switch("sw-mirror", s.settings.mirror, strs.mirror_toggle_a11y, toggle_mirror)),
         )
         .child(
             row().w_full().center_y().gap(10.0)
-                .child(col().gap(1.0).grow(1.0).child(text(strs.sensitivity_title).font(body(13.0, 600.0)).color(TEXT)).child(text(strs.sensitivity_sub).font(body(11.0, 450.0)).color(MUTED)))
+                .child(col().gap(1.0).grow(1.0).min_w(0.0).child(text(strs.sensitivity_title).font(body(12.5, 600.0)).color(TEXT)).child(text(strs.sensitivity_sub).font(body(10.5, 450.0)).color(MUTED)))
                 .child(
                     row().w(146.0).gap(4.0)
                         .child(seg_button("sens-easy", i18n::sensitivity_label(lang, Sensitivity::Easy), sens == Sensitivity::Easy, Sensitivity::Easy))
@@ -799,22 +924,45 @@ fn controls_card(s: &State) -> El {
                 .label(strs.trigger_a11y)
                 .focusable(true)
                 .w_full()
-                .h(44.0)
+                .h(40.0)
                 .center_y()
                 .gap(8.0)
-                .px(16.0)
-                .radius(12.0)
+                .px(14.0)
+                .radius(11.0)
                 .linear_gradient(0.0, [(0.0, Color { r: 1.0, g: 0.80, b: 0.36, a: 1.0 }), (1.0, ORANGE)])
                 .border(1.0, rgba(255, 230, 170, 0.45))
-                .shadow(0.0, 6.0, rgba(255, 130, 40, 0.25))
+                .shadow(0.0, 5.0, rgba(255, 130, 40, 0.25))
                 .press_fill(ORANGE)
                 .on_press(|s: &mut State| {
                     s.controls.trigger.store(true, Ordering::Relaxed);
                 })
-                .child(canvas(seal_shape(INK)).size(17.0, 17.0))
-                .child(text(strs.trigger_btn).font(body(14.0, 750.0)).color(INK))
+                .child(canvas(seal_shape(INK)).size(16.0, 16.0))
+                .child(text(strs.trigger_btn).font(body(13.5, 750.0)).color(INK))
                 .child(el().grow(1.0))
                 .child(keycap("SPACE")),
+        )
+        .child(
+            row()
+                .key("trigger-clones-btn")
+                .role("button")
+                .label(strs.trigger_clones_a11y)
+                .focusable(true)
+                .w_full()
+                .h(32.0)
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .radius(10.0)
+                .fill(PANEL_2)
+                .border(1.0, BORDER)
+                .motion(motion::SNAPPY)
+                .on_press(|s: &mut State| {
+                    s.controls.trigger_clones.store(true, Ordering::Relaxed);
+                })
+                .child(canvas(clone_shape(AMBER)).size(15.0, 15.0))
+                .child(text(strs.trigger_clones_btn).font(body(12.0, 600.0)).color(TEXT))
+                .child(el().grow(1.0))
+                .child(keycap("C")),
         )
 }
 
@@ -825,6 +973,7 @@ fn footer_row(s: &State) -> El {
         Some(SceneKind::Seal) => strs.scene_seal,
         Some(SceneKind::Kawarimi) => strs.scene_kawarimi,
         Some(SceneKind::Setup) => strs.scene_setup,
+        Some(SceneKind::Clones) => strs.scene_clones,
         None => "v0.1.0",
     };
     row()
@@ -868,6 +1017,7 @@ fn kind_card(s: &State, kind: SubstitutionKind) -> El {
         .checked(selected)
         .focusable(true)
         .grow(1.0)
+        .min_w(0.0)
         .padding(8.0)
         .gap(6.0)
         .radius(14.0)
@@ -919,11 +1069,112 @@ fn toggle_row(
         .center_y()
         .gap(10.0)
         .child(
-            col().gap(1.0).grow(1.0)
+            col().gap(1.0).grow(1.0).min_w(0.0)
                 .child(text(title).font(body(13.0, 600.0)).color(TEXT))
                 .child(text(subtitle).font(body(11.0, 450.0)).color(MUTED)),
         )
         .child(toggle_switch(key, on, a11y, toggle))
+}
+
+fn custom_image_block(s: &State) -> Option<El> {
+    if s.settings.substitution_kind != SubstitutionKind::Custom {
+        return None;
+    }
+    let lang = s.settings.language;
+    let strs = i18n::strings(lang);
+    let has_image = s.settings.custom_image.is_some();
+    let path_text = match s.settings.custom_image.as_deref() {
+        Some(path) => truncate_path(path, 66),
+        None => strs.custom_image_none.to_string(),
+    };
+    let upload_btn = el()
+        .key("custom-upload-btn")
+        .role("button")
+        .label(strs.custom_upload_a11y)
+        .focusable(true)
+        .grow(1.0)
+        .h(34.0)
+        .center()
+        .radius(10.0)
+        .linear_gradient(0.0, [(0.0, Color { r: 1.0, g: 0.80, b: 0.36, a: 1.0 }), (1.0, ORANGE)])
+        .border(1.0, rgba(255, 230, 170, 0.45))
+        .press_fill(ORANGE)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            let lang = s.settings.language;
+            let strs = i18n::strings(lang);
+            let options = FileDialogOptions {
+                title: strs.custom_dialog_title.to_string(),
+                ..Default::default()
+            }
+            .filter(strs.custom_dialog_filter, &["png", "jpg", "jpeg"]);
+            tx.open_file(options, |s: &mut State, result, _tx| match result {
+                Ok(Some(path)) => {
+                    let _ = s.upload_custom_image(&path);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let lang = s.settings.language;
+                    s.custom_error = Some(i18n::custom_image_dialog_failed(lang, e.to_string()));
+                }
+            });
+        })
+        .child(text(strs.custom_upload_btn).font(body(12.5, 750.0)).color(INK));
+    let remove_btn = el()
+        .key("custom-remove-btn")
+        .role("button")
+        .label(strs.custom_remove_a11y)
+        .focusable(true)
+        .h(34.0)
+        .center()
+        .px(12.0)
+        .radius(10.0)
+        .fill(PANEL)
+        .border(1.0, BORDER)
+        .motion(motion::SNAPPY)
+        .on_press(|s: &mut State| s.remove_custom_image())
+        .child(text(strs.custom_remove_btn).font(body(12.0, 600.0)).color(TEXT));
+    let mut buttons = row().w_full().gap(8.0).center_y().child(upload_btn);
+    if has_image {
+        buttons = buttons.child(remove_btn);
+    }
+    let mut block = col()
+        .key("custom-image-block")
+        .w_full()
+        .padding(12.0)
+        .gap(7.0)
+        .radius(14.0)
+        .fill(PANEL_2)
+        .border(1.0, if s.custom_error.is_some() { RED.alpha(0.45) } else { BORDER })
+        .child(
+            row()
+                .key("custom-block-header")
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(overline(i18n::kind_label(lang, SubstitutionKind::Custom), AMBER))
+                .child(el().grow(1.0))
+                .child(text(i18n::kind_description(lang, SubstitutionKind::Custom)).font(body(11.0, 450.0)).color(MUTED)),
+        )
+        .child(
+            row()
+                .key("custom-block-file")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(text(strs.custom_image_current).font(mono(8.5, 700.0, 1.2)).color(FAINT))
+                .child(text(path_text).font(mono(10.0, 500.0, 0.2)).color(if has_image { MUTED } else { FAINT })),
+        );
+    if let Some(err) = &s.custom_error {
+        block = block.child(
+            text(err.clone())
+                .key("custom-error-line")
+                .font(body(11.0, 550.0))
+                .color(RED)
+                .w_full()
+                .wrap(),
+        );
+    }
+    Some(block.child(buttons.key("custom-block-buttons")))
 }
 
 fn settings_modal(s: &State) -> El {
@@ -932,9 +1183,13 @@ fn settings_modal(s: &State) -> El {
     let sens = s.settings.sensitivity;
     let strs = i18n::strings(language);
 
-    let mut kind_row = row().w_full().gap(10.0);
-    for k in SubstitutionKind::ALL {
-        kind_row = kind_row.child(kind_card(s, k));
+    let mut kind_rows = col().key("kind-picker").w_full().gap(10.0);
+    for chunk in SubstitutionKind::ALL.chunks(3) {
+        let mut row_el = row().w_full().gap(10.0);
+        for k in chunk {
+            row_el = row_el.child(kind_card(s, *k));
+        }
+        kind_rows = kind_rows.child(row_el);
     }
     let mut language_row = row().w(216.0).gap(4.0);
     for lang in Language::ALL {
@@ -944,6 +1199,78 @@ fn settings_modal(s: &State) -> El {
         };
         language_row = language_row.child(language_button(key, lang.label(), lang, language == lang));
     }
+
+    let mut object_header = row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .child(overline(strs.substitution_object_overline, FAINT))
+        .child(el().grow(1.0));
+    if kind != SubstitutionKind::Custom {
+        object_header = object_header
+            .child(text(i18n::kind_description(language, kind)).font(body(11.5, 450.0)).color(MUTED));
+    }
+    let mut scroll_body = col()
+        .w_full()
+        .gap(10.0)
+        .child(object_header)
+        .child(kind_rows);
+    if let Some(block) = custom_image_block(s) {
+        scroll_body = scroll_body.child(block);
+    }
+    scroll_body = scroll_body
+        .child(hrule())
+        .child(
+            row().w_full().center_y().gap(12.0)
+                .child(
+                    col().gap(1.0).grow(1.0).min_w(0.0)
+                        .child(text(strs.language_title).font(body(13.0, 600.0)).color(TEXT))
+                        .child(text(strs.language_sub).font(body(11.0, 450.0)).color(MUTED)),
+                )
+                .child(language_row),
+        )
+        .child(hrule())
+        .child(
+            col().w_full().gap(10.0)
+                .child(overline(strs.camera_gesture_overline, FAINT))
+                .child(toggle_row(
+                    "settings-sw-skeleton",
+                    strs.skeleton_title,
+                    strs.skeleton_sub,
+                    s.settings.show_skeleton,
+                    strs.skeleton_toggle_a11y,
+                    toggle_skeleton,
+                ))
+                .child(toggle_row(
+                    "settings-sw-mirror",
+                    strs.mirror_title,
+                    strs.mirror_sub,
+                    s.settings.mirror,
+                    strs.mirror_toggle_a11y,
+                    toggle_mirror,
+                ))
+                .child(
+                    row().w_full().center_y().gap(10.0)
+                        .child(
+                            col().gap(1.0).grow(1.0).min_w(0.0)
+                                .child(text(strs.sensitivity_title).font(body(13.0, 600.0)).color(TEXT))
+                                .child(text(strs.sensitivity_sub).font(body(11.0, 450.0)).color(MUTED)),
+                        )
+                        .child(
+                            row().w(186.0).gap(4.0)
+                                .child(seg_button("settings-sens-easy", i18n::sensitivity_label(language, Sensitivity::Easy), sens == Sensitivity::Easy, Sensitivity::Easy))
+                                .child(seg_button("settings-sens-normal", i18n::sensitivity_label(language, Sensitivity::Normal), sens == Sensitivity::Normal, Sensitivity::Normal))
+                                .child(seg_button("settings-sens-strict", i18n::sensitivity_label(language, Sensitivity::Strict), sens == Sensitivity::Strict, Sensitivity::Strict)),
+                        ),
+                ),
+        )
+        .child(hrule())
+        .child(
+            row().w_full().center_y().gap(6.0)
+                .child(text(strs.autosave_note).font(body(11.0, 450.0)).color(FAINT))
+                .child(el().grow(1.0))
+                .child(text(i18n::saved_to(language, Settings::path().display())).font(mono(9.0, 500.0, 0.2)).color(FAINT)),
+        );
 
     let modal = col()
         .key("settings-modal")
@@ -984,66 +1311,13 @@ fn settings_modal(s: &State) -> El {
         )
         .child(hrule())
         .child(
-            col().w_full().gap(10.0)
-                .child(
-                    row().w_full().center_y().gap(10.0)
-                        .child(overline(strs.substitution_object_overline, FAINT))
-                        .child(el().grow(1.0))
-                        .child(text(i18n::kind_description(language, kind)).font(body(11.5, 450.0)).color(MUTED)),
-                )
-                .child(kind_row),
-        )
-        .child(hrule())
-        .child(
-            row().w_full().center_y().gap(12.0)
-                .child(
-                    col().gap(1.0).grow(1.0)
-                        .child(text(strs.language_title).font(body(13.0, 600.0)).color(TEXT))
-                        .child(text(strs.language_sub).font(body(11.0, 450.0)).color(MUTED)),
-                )
-                .child(language_row),
-        )
-        .child(hrule())
-        .child(
-            col().w_full().gap(10.0)
-                .child(overline(strs.camera_gesture_overline, FAINT))
-                .child(toggle_row(
-                    "settings-sw-skeleton",
-                    strs.skeleton_title,
-                    strs.skeleton_sub,
-                    s.settings.show_skeleton,
-                    strs.skeleton_toggle_a11y,
-                    toggle_skeleton,
-                ))
-                .child(toggle_row(
-                    "settings-sw-mirror",
-                    strs.mirror_title,
-                    strs.mirror_sub,
-                    s.settings.mirror,
-                    strs.mirror_toggle_a11y,
-                    toggle_mirror,
-                ))
-                .child(
-                    row().w_full().center_y().gap(10.0)
-                        .child(
-                            col().gap(1.0).grow(1.0)
-                                .child(text(strs.sensitivity_title).font(body(13.0, 600.0)).color(TEXT))
-                                .child(text(strs.sensitivity_sub).font(body(11.0, 450.0)).color(MUTED)),
-                        )
-                        .child(
-                            row().w(186.0).gap(4.0)
-                                .child(seg_button("settings-sens-easy", i18n::sensitivity_label(language, Sensitivity::Easy), sens == Sensitivity::Easy, Sensitivity::Easy))
-                                .child(seg_button("settings-sens-normal", i18n::sensitivity_label(language, Sensitivity::Normal), sens == Sensitivity::Normal, Sensitivity::Normal))
-                                .child(seg_button("settings-sens-strict", i18n::sensitivity_label(language, Sensitivity::Strict), sens == Sensitivity::Strict, Sensitivity::Strict)),
-                        ),
-                ),
-        )
-        .child(hrule())
-        .child(
-            row().w_full().center_y().gap(6.0)
-                .child(text(strs.autosave_note).font(body(11.0, 450.0)).color(FAINT))
-                .child(el().grow(1.0))
-                .child(text(i18n::saved_to(language, Settings::path().display())).font(mono(9.0, 500.0, 0.2)).color(FAINT)),
+            col()
+                .key("settings-scroll")
+                .w_full()
+                .max_h(570.0)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(14.0)
+                .child(scroll_body),
         );
 
     el()
@@ -1051,6 +1325,7 @@ fn settings_modal(s: &State) -> El {
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
+        .padding(24.0)
         .center()
         .fill(rgba(5, 7, 11, 0.72))
         .backdrop_blur(12.0)
