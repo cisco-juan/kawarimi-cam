@@ -1,0 +1,667 @@
+//! The substitution-jutsu effect ("Kawarimi no Jutsu"): the person is replaced by the clean
+//! background plate and a wooden log pops in with smoke, leaves, a shockwave and a flash, then
+//! the log vanishes in a second puff and the live person returns.
+//!
+//! All motion is analytic in `t` (no per-frame particle state), so frames are deterministic and
+//! easy to snapshot in tests.
+
+use crate::draw::{Canvas, ease_out_back, hash2, mix_rgb};
+use crate::frame::{Mask, RgbFrame, smoothstep};
+use crate::gesture::{SealUpdate, seal_features};
+use crate::hand::{FINGERTIPS, HAND_CONNECTIONS, Hand};
+use crate::sprites::LogSprite;
+
+pub const FX_DURATION: f32 = 2.45;
+/// Time before the end when the log puffs out and the person fades back in.
+pub const FADE_OUT: f32 = 0.38;
+const FADE_OUT_START: f32 = FX_DURATION - FADE_OUT;
+
+#[derive(Clone, Debug)]
+pub struct KawarimiEffect {
+    pub active: bool,
+    pub t: f32,
+    pub duration: f32,
+    /// Normalized (x/W, y/H) base center of the log.
+    pub anchor: [f32; 2],
+    /// Log sprite height as a fraction of frame height.
+    pub log_height: f32,
+    pub seed: u32,
+}
+
+impl Default for KawarimiEffect {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KawarimiEffect {
+    pub fn new() -> Self {
+        Self { active: false, t: 0.0, duration: FX_DURATION, anchor: [0.5, 0.9], log_height: 0.55, seed: 1 }
+    }
+
+    pub fn trigger(&mut self, anchor: [f32; 2], log_height: f32, seed: u32) {
+        self.active = true;
+        self.t = 0.0;
+        self.anchor = [anchor[0].clamp(0.08, 0.92), anchor[1].clamp(0.35, 0.98)];
+        self.log_height = log_height.clamp(0.25, 0.85);
+        self.seed = seed;
+    }
+
+    /// Trigger anchored on the person found in `mask`.
+    pub fn trigger_for_mask(&mut self, mask: &Mask, seed: u32) {
+        let h = mask.height.max(1) as f32;
+        let w = mask.width.max(1) as f32;
+        if let Some(bb) = mask.bbox(0.5) {
+            let person_h = bb.height() / h;
+            let log_h = (person_h * 0.68).clamp(0.32, 0.82);
+            let ax = ((bb.center()[0]) / w).clamp(0.12, 0.88);
+            // The base sits near the bottom of the person, kept a little above the frame edge.
+            let ay = ((bb.y1 - h * 0.015) / h).clamp(0.35, 0.975);
+            self.trigger([ax, ay], log_h, seed);
+        } else {
+            self.trigger([0.5, 0.92], 0.55, seed);
+        }
+    }
+
+    /// Advance the effect; returns true while it is (or just was) active.
+    pub fn update(&mut self, dt: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.t += dt.max(0.0);
+        if self.t >= self.duration {
+            self.active = false;
+            self.t = 0.0;
+        }
+        self.active
+    }
+
+    /// Fraction of the person replaced by the background (0 = live, 1 = hidden).
+    pub fn cover(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let in_ = smoothstep(0.0, 0.10, self.t);
+        let out = 1.0 - smoothstep(FADE_OUT_START + 0.06, self.duration - 0.02, self.t);
+        in_ * out
+    }
+
+    pub fn log_alpha(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let appear = smoothstep(0.01, 0.13, self.t);
+        let leave = 1.0 - smoothstep(FADE_OUT_START, FADE_OUT_START + 0.11, self.t);
+        appear * leave
+    }
+
+    pub fn log_scale(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        // Springy overshoot pop-in.
+        let u = ((self.t - 0.01) / 0.26).clamp(0.0, 1.0);
+        let pop = ease_out_back(u, 2.4);
+        let exit = 1.0 + 0.16 * smoothstep(FADE_OUT_START, FADE_OUT_START + 0.11, self.t);
+        pop * exit
+    }
+
+    pub fn log_rotation(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let wobble = 0.06 * (self.t * 11.0).sin() * (-self.t * 3.4).exp();
+        let tilt = 0.035;
+        tilt + wobble
+    }
+
+    /// Pixel offset of the camera shake for frame height `h`.
+    pub fn shake_px(&self, h: f32) -> [f32; 2] {
+        if !self.active || self.t > 0.5 {
+            return [0.0, 0.0];
+        }
+        let scale = h / 480.0;
+        let amp = 8.5 * scale * (-self.t * 12.0).exp() * smoothstep(0.0, 0.02, self.t);
+        let p = (self.seed % 97) as f32 * 0.61;
+        [amp * (self.t * 82.0 + p).sin(), amp * (self.t * 71.0 + p * 1.7).cos()]
+    }
+
+    /// 0..1 white flash right at the trigger instant.
+    pub fn flash_alpha(&self) -> f32 {
+        if !self.active || self.t > 0.14 {
+            return 0.0;
+        }
+        let u = (self.t / 0.14).clamp(0.0, 1.0);
+        (1.0 - u).powi(2) * 0.68
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Analytic particles
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Puff {
+    spawn: f32,
+    angle: f32,
+    speed: f32,
+    r0: f32,
+    grow: f32,
+    life: f32,
+    alpha: f32,
+    tint: f32,
+    front: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Leaf {
+    spawn: f32,
+    angle: f32,
+    speed: f32,
+    spin: f32,
+    rx: f32,
+    ry: f32,
+    life: f32,
+    hue: f32,
+}
+
+struct Burst {
+    puffs: Vec<Puff>,
+    leaves: Vec<Leaf>,
+}
+
+fn make_burst(seed: u32, t0: f32, count: usize, spread: f32, life_scale: f32) -> Burst {
+    let mut puffs = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = seed.wrapping_mul(31).wrapping_add((i as u32).wrapping_mul(17));
+        let h = |k: u32| hash2(base.wrapping_add(k) as i32, (t0 * 100.0) as i32 * 13 + 7);
+        // Billow out to both sides of the log, leaving the middle readable.
+        let side = if h(1) > 0.5 { 1.0 } else { -1.0 };
+        let lateral = side * (0.30 + 0.70 * h(3));
+        let angle = -std::f32::consts::FRAC_PI_2 + lateral * spread;
+        let r0 = 0.046 + 0.036 * h(4);
+        puffs.push(Puff {
+            spawn: t0 + h(5) * 0.075,
+            angle,
+            speed: 120.0 + 150.0 * h(6),
+            r0,
+            grow: 1.25 + 0.95 * h(7),
+            life: (0.58 + 0.5 * h(8)) * life_scale,
+            alpha: 0.42 + 0.28 * h(9),
+            tint: h(10),
+            front: h(11) > 0.66,
+        });
+    }
+    let mut leaves = Vec::new();
+    for i in 0..6 {
+        let base = seed.wrapping_mul(53).wrapping_add((i as u32).wrapping_mul(29));
+        let h = |k: u32| hash2(base.wrapping_add(k) as i32, (t0 * 100.0) as i32 * 7 + 3);
+        leaves.push(Leaf {
+            spawn: t0 + 0.03 + h(1) * 0.08,
+            angle: -std::f32::consts::FRAC_PI_2 + (h(2) * 2.0 - 1.0) * 1.5,
+            speed: 110.0 + 130.0 * h(3),
+            spin: (h(4) * 2.0 - 1.0) * 9.0,
+            rx: 0.022 + 0.012 * h(5),
+            ry: 0.010 + 0.005 * h(6),
+            life: 0.65 + 0.4 * h(7),
+            hue: h(8),
+        });
+    }
+    Burst { puffs, leaves }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compositor
+// ---------------------------------------------------------------------------------------------
+
+pub struct Compositor {
+    layer: Canvas,
+    scratch: Vec<u8>,
+    pub log: LogSprite,
+    pub show_skeleton: bool,
+}
+
+pub struct ComposeInput<'a> {
+    pub frame: &'a RgbFrame,
+    /// Person matte at frame resolution (already mirrored if the frame is).
+    pub mask: Option<&'a Mask>,
+    pub hands: &'a [Hand],
+    /// Latest seal tracker output, used for skeleton colors and the progress arc.
+    pub seal: Option<&'a SealUpdate>,
+    /// Complete background plate to reveal behind the person.
+    pub plate: Option<&'a RgbFrame>,
+    pub fx: &'a KawarimiEffect,
+}
+
+impl Compositor {
+    pub fn new() -> Self {
+        Self { layer: Canvas::new(1, 1), scratch: Vec::new(), log: LogSprite::build(), show_skeleton: true }
+    }
+
+    pub fn compose(&mut self, input: &ComposeInput, out: &mut RgbFrame) {
+        let w = input.frame.width;
+        let h = input.frame.height;
+        if out.width != w || out.height != h {
+            *out = RgbFrame::new(w, h);
+        }
+        out.data.copy_from_slice(&input.frame.data);
+        if w == 0 || h == 0 {
+            return;
+        }
+        if self.layer.w != w || self.layer.h != h {
+            self.layer = Canvas::new(w, h);
+        }
+
+        if input.fx.active {
+            self.compose_kawarimi(input, out);
+        } else if self.show_skeleton && !input.hands.is_empty() {
+            self.draw_skeletons(input, out);
+        }
+    }
+
+    fn compose_kawarimi(&mut self, input: &ComposeInput, out: &mut RgbFrame) {
+        let w = input.frame.width;
+        let h = input.frame.height;
+        let fx = input.fx;
+        let scale = h as f32 / 480.0;
+
+        // 1. Replace the person with the background plate.
+        if let (Some(mask), Some(plate)) = (input.mask, input.plate) {
+            if mask.width == w && mask.height == h && plate.width == w && plate.height == h {
+                let radius = ((h as f32 / 52.0).round() as usize).clamp(5, 16);
+                let matte = mask.dilate_feather(radius);
+                let cover = fx.cover();
+                for i in 0..w * h {
+                    let a = matte.data[i] * cover;
+                    if a <= 0.001 {
+                        continue;
+                    }
+                    let inv = 1.0 - a;
+                    let o = i * 3;
+                    for c in 0..3 {
+                        let v = input.frame.data[o + c] as f32 * inv + plate.data[o + c] as f32 * a;
+                        out.data[o + c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        // 2. Effect layer in pixel space.
+        let layer = &mut self.layer;
+        layer.clear();
+        let ax = fx.anchor[0] * w as f32;
+        let ay = fx.anchor[1] * h as f32;
+        let log_px = fx.log_height * h as f32;
+        let t = fx.t;
+
+        let burst_in = make_burst(fx.seed, 0.0, 16, 1.32, 1.0);
+        let burst_out = make_burst(fx.seed ^ 0x5bd1_e995, FADE_OUT_START + 0.02, 11, 1.2, 0.85);
+
+        // Shockwave rings at the trigger and at the log's exit.
+        let ring_color = [1.0, 0.85, 0.55];
+        for (start, max_r, width0, strength) in [(0.0f32, 0.50f32, 8.0f32, 0.55f32), (0.05, 0.38, 5.5, 0.34), (FADE_OUT_START + 0.04, 0.32, 5.5, 0.34)] {
+            let u = (t - start) / 0.42;
+            if u > 0.0 && u < 1.0 {
+                let e = 1.0 - (1.0 - u).powi(3);
+                let r = (0.05 + (max_r - 0.05) * e) * h as f32;
+                let thickness = (width0 * (1.0 - u) + 1.2) * scale;
+                let alpha = (1.0 - u).powi(2) * strength;
+                layer.ring(ax, ay - log_px * 0.10, r, thickness, ring_color, alpha);
+            }
+        }
+
+        // Smoke behind the log.
+        for b in [&burst_in, &burst_out] {
+            for p in &b.puffs {
+                if p.front {
+                    continue;
+                }
+                draw_puff(layer, p, ax, ay, log_px, scale, t);
+            }
+        }
+
+        // Ground shadow under the log.
+        let la = fx.log_alpha();
+        if la > 0.01 {
+            let sk = fx.log_scale();
+            let sh_rx = log_px * 0.27 * sk;
+            let sh_ry = log_px * 0.055 * sk;
+            layer.ellipse(ax, ay - sh_ry * 0.25, sh_rx, sh_ry, 0.0, [0.0, 0.0, 0.0], 0.28 * la);
+            layer.ellipse(ax, ay - sh_ry * 0.25, sh_rx * 0.7, sh_ry * 0.72, 0.0, [0.0, 0.0, 0.0], 0.25 * la);
+        }
+
+        // Log sprite.
+        if la > 0.01 {
+            let sprite_scale = (log_px / self.log.height as f32) * fx.log_scale();
+            layer.blit_transformed(&self.log.canvas, [ax, ay], self.log.anchor, sprite_scale, fx.log_rotation(), la);
+        }
+
+        // Smoke in front of the log + leaves.
+        for b in [&burst_in, &burst_out] {
+            for p in &b.puffs {
+                if !p.front {
+                    continue;
+                }
+                draw_puff(layer, p, ax, ay, log_px, scale, t);
+            }
+            for leaf in &b.leaves {
+                let age = t - leaf.spawn;
+                if age <= 0.0 || age >= leaf.life {
+                    continue;
+                }
+                let u = age / leaf.life;
+                let speed = leaf.speed * scale;
+                let g = 260.0 * scale;
+                let x = ax + leaf.angle.cos() * speed * age * (1.0 - 0.25 * u);
+                let y = ay - log_px * 0.15 + leaf.angle.sin() * speed * age + 0.5 * g * age * age;
+                let rot = leaf.spin * age + leaf.angle;
+                let col = if leaf.hue > 0.45 { hex([0.36, 0.72, 0.36]) } else { hex([0.86, 0.62, 0.26]) };
+                let alpha = (1.0 - smoothstep(0.65, 1.0, u)).min(1.0) * 0.95;
+                let rx = leaf.rx * h as f32;
+                let ry = leaf.ry * h as f32;
+                layer.ellipse(x, y, rx + 2.0 * scale, ry + 2.0 * scale, rot, hex([0.16, 0.12, 0.06]), alpha * 0.85);
+                layer.ellipse(x, y, rx, ry, rot, col, alpha);
+                layer.ellipse(x - rx * 0.15, y - ry * 0.2, rx * 0.55, ry * 0.45, rot, mix_rgb(col, [1.0, 1.0, 0.8], 0.35), alpha * 0.7);
+            }
+        }
+
+        // Sparkles at the trigger instant.
+        for i in 0..10u32 {
+            let base = fx.seed.wrapping_mul(19).wrapping_add(i.wrapping_mul(23));
+            let hsh = |k: u32| hash2(base.wrapping_add(k) as i32, 911);
+            let spawn = hsh(1) * 0.05;
+            let age = t - spawn;
+            if age <= 0.0 || age > 0.5 {
+                continue;
+            }
+            let u = age / 0.5;
+            let ang = hsh(2) * std::f32::consts::TAU;
+            let dist = (0.04 + 0.26 * (1.0 - (1.0 - u).powi(2)) * (0.5 + hsh(3))) * h as f32;
+            let sx = ax + ang.cos() * dist;
+            let sy = ay - log_px * 0.2 + ang.sin() * dist - u * 20.0 * scale;
+            let r = (2.6 * (1.0 - u) + 0.8) * scale;
+            layer.circle(sx, sy, r * 2.2, [1.0, 0.75, 0.35], 0.35 * (1.0 - u));
+            layer.circle(sx, sy, r, [1.0, 0.95, 0.78], 0.95 * (1.0 - u));
+        }
+
+        // Full-frame flash.
+        let fa = fx.flash_alpha();
+        if fa > 0.001 {
+            for p in &mut layer.px {
+                let inv = 1.0 - fa;
+                p[0] = p[0] * inv + 1.0 * fa;
+                p[1] = p[1] * inv + 0.97 * fa;
+                p[2] = p[2] * inv + 0.9 * fa;
+                p[3] = p[3] * inv + fa;
+            }
+        }
+
+        layer.composite_over(out, 1.0);
+
+        // 3. Camera shake in the first half second.
+        let [sx, sy] = fx.shake_px(h as f32);
+        let dx = sx.round() as i32;
+        let dy = sy.round() as i32;
+        if dx != 0 || dy != 0 {
+            shift_frame(out, dx, dy, &mut self.scratch);
+        }
+    }
+
+    fn draw_skeletons(&mut self, input: &ComposeInput, out: &mut RgbFrame) {
+        let w = input.frame.width as f32;
+        let h = input.frame.height as f32;
+        let scale = (h / 480.0).clamp(0.6, 2.5);
+        let layer = &mut self.layer;
+        layer.clear();
+        let aspect = w / h.max(1.0);
+
+        for (hi, hand) in input.hands.iter().enumerate() {
+            let feats = seal_features(hand, aspect);
+            let score = input.seal.and_then(|s| s.per_hand.get(hi).copied()).unwrap_or(feats.score);
+            let hot = smoothstep(0.22, 0.80, score);
+            let base = hex([0.42, 0.92, 0.98]);
+            let amber = hex([1.0, 0.68, 0.20]);
+            let col = mix_rgb(base, amber, hot);
+            let pt = |i: usize| -> [f32; 2] { [hand.landmarks[i].x * w, hand.landmarks[i].y * h] };
+            let is_best = input.seal.and_then(|s| s.hand) == Some(hi) || (input.seal.is_none() && feats.score > 0.0);
+
+            // Glow pass + core pass for every bone.
+            for &(a, b) in HAND_CONNECTIONS.iter() {
+                let (pa, pb) = (pt(a), pt(b));
+                layer.line(pa[0], pa[1], pb[0], pb[1], 9.0 * scale, col, 0.16 + 0.12 * hot);
+            }
+            for &(a, b) in HAND_CONNECTIONS.iter() {
+                let (pa, pb) = (pt(a), pt(b));
+                layer.line(pa[0], pa[1], pb[0], pb[1], 3.2 * scale, col, 0.92);
+            }
+            // Joints.
+            for i in 0..21 {
+                let p = pt(i);
+                let is_tip = FINGERTIPS.contains(&i);
+                if is_tip {
+                    layer.circle(p[0], p[1], 8.5 * scale, col, 0.28);
+                    layer.circle(p[0], p[1], 4.6 * scale, [1.0, 1.0, 1.0], 0.95);
+                    layer.circle(p[0], p[1], 3.0 * scale, col, 0.9);
+                } else {
+                    layer.circle(p[0], p[1], 5.5 * scale, col, 0.25);
+                    layer.circle(p[0], p[1], 2.8 * scale, mix_rgb(col, [1.0, 1.0, 1.0], 0.55), 0.95);
+                }
+            }
+
+            // Seal progress ring around the joined index + middle fingertips.
+            if is_best && score > 0.06 {
+                let tip8 = pt(8);
+                let tip12 = pt(12);
+                let cx = (tip8[0] + tip12[0]) * 0.5;
+                let cy = (tip8[1] + tip12[1]) * 0.5 - 6.0 * scale;
+                let palm_px = {
+                    let p0 = pt(0);
+                    let p9 = pt(9);
+                    ((p9[0] - p0[0]).powi(2) + (p9[1] - p0[1]).powi(2)).sqrt()
+                };
+                let r = (palm_px * 0.42).clamp(26.0 * scale, 68.0 * scale);
+                let progress = input.seal.map(|s| s.progress).unwrap_or(0.0);
+                let a0 = -std::f32::consts::FRAC_PI_2;
+                layer.ring(cx, cy, r, 9.0 * scale, [0.03, 0.05, 0.08], 0.55);
+                if progress > 0.002 {
+                    let col2 = if progress >= 0.999 { hex([1.0, 0.83, 0.42]) } else { amber };
+                    layer.arc(cx, cy, r, 9.0 * scale, a0 - 0.02, a0 + progress * std::f32::consts::TAU + 0.02, col2, 0.55);
+                    layer.arc(cx, cy, r, 5.5 * scale, a0, a0 + progress * std::f32::consts::TAU, if progress >= 0.999 { [1.0, 0.97, 0.82] } else { [1.0, 0.82, 0.38] }, 1.0);
+                }
+                layer.circle(cx, cy, 3.0 * scale, [1.0, 0.95, 0.85], 0.85 * smoothstep(0.06, 0.5, score));
+            }
+        }
+        layer.composite_over(out, 1.0);
+    }
+}
+
+impl Default for Compositor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn draw_puff(layer: &mut Canvas, p: &Puff, ax: f32, ay: f32, log_px: f32, scale: f32, t: f32) {
+    let age = t - p.spawn;
+    if age <= 0.0 || age >= p.life {
+        return;
+    }
+    let u = age / p.life;
+    let ease = 1.0 - (1.0 - u).powi(2);
+    let dist = p.speed * scale * p.life * (0.25 + 0.75 * ease) * 0.55;
+    let x = ax + p.angle.cos() * dist;
+    let y = ay - log_px * 0.14 + p.angle.sin() * dist - 14.0 * scale * ease;
+    // r0 is in frame-height units (0.055..0.10 at 480p), growing to ~2.3x as it billows.
+    let radius = p.r0 * (1.0 + p.grow * ease) * 480.0 * scale;
+    let fade_in = smoothstep(0.0, 0.12, u);
+    let fade_out = 1.0 - smoothstep(0.42, 0.95, u);
+    let alpha = p.alpha * fade_in * fade_out * 0.68;
+    let warm = [1.0, 0.97, 0.92];
+    let cool = [0.80, 0.83, 0.88];
+    let col = mix_rgb(warm, cool, p.tint * 0.6);
+    // Overlapping puffs give a billowy silhouette.
+    layer.puff(x, y, radius, col, alpha);
+    layer.puff(x + radius * 0.34, y + radius * 0.18, radius * 0.72, col, alpha * 0.75);
+    layer.puff(x - radius * 0.30, y - radius * 0.22, radius * 0.62, mix_rgb(col, [1.0, 1.0, 1.0], 0.35), alpha * 0.65);
+}
+
+#[inline]
+fn hex(rgb: [f32; 3]) -> [f32; 3] {
+    rgb
+}
+
+fn shift_frame(frame: &mut RgbFrame, dx: i32, dy: i32, scratch: &mut Vec<u8>) {
+    let w = frame.width as i32;
+    let h = frame.height as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(&frame.data);
+    let src = scratch;
+    for y in 0..h {
+        let sy = (y - dy).clamp(0, h - 1);
+        for x in 0..w {
+            let sx = (x - dx).clamp(0, w - 1);
+            let di = ((y * w + x) * 3) as usize;
+            let si = ((sy * w + sx) * 3) as usize;
+            frame.data[di..di + 3].copy_from_slice(&src[si..si + 3]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(w: usize, h: usize) -> (RgbFrame, RgbFrame, Mask) {
+        let live = RgbFrame::filled(w, h, [30, 60, 120]); // "background" blue
+        let mut person = RgbFrame::new(w, h);
+        let mut mask = Mask::new(w, h);
+        person.data.copy_from_slice(&live.data);
+        // Person: a vertical block in the middle.
+        for y in h / 5..h * 9 / 10 {
+            for x in w / 3..w * 2 / 3 {
+                person.set(x, y, [230, 90, 60]);
+                mask.set(x, y, 1.0);
+            }
+        }
+        // Plate: warm beige room.
+        let plate = RgbFrame::filled(w, h, [210, 180, 140]);
+        (person, plate, mask)
+    }
+
+    #[test]
+    fn cover_and_log_alpha_follow_the_timeline() {
+        let mut fx = KawarimiEffect::new();
+        assert_eq!(fx.cover(), 0.0);
+        fx.trigger([0.5, 0.9], 0.5, 7);
+        assert!(fx.active);
+        assert_eq!(fx.cover(), 0.0);
+        fx.t = 0.2;
+        assert_eq!(fx.cover(), 1.0);
+        assert!(fx.log_alpha() > 0.99);
+        assert!(fx.log_scale() > 0.98);
+        fx.t = FADE_OUT_START + 0.05;
+        assert!(fx.cover() > 0.99, "person is still hidden while the log starts to leave");
+        fx.t = FADE_OUT_START + 0.15;
+        assert!(fx.log_alpha() < 0.05, "log leaves before the person returns");
+        assert!(fx.cover() > 0.5, "person still mostly hidden mid fade-out: {}", fx.cover());
+        fx.t = FX_DURATION - 0.01;
+        assert!(fx.cover() < 0.2, "person fades back in");
+        // Update past the end deactivates and resets.
+        fx.t = FX_DURATION - 0.02;
+        assert!(!fx.update(0.1));
+        assert!(!fx.active);
+        assert_eq!(fx.cover(), 0.0);
+    }
+
+    #[test]
+    fn trigger_for_mask_places_the_log_on_the_person() {
+        let (_, _, mask) = scene(160, 120);
+        let mut fx = KawarimiEffect::new();
+        fx.trigger_for_mask(&mask, 3);
+        assert!(fx.active);
+        assert!((fx.anchor[0] - 0.5).abs() < 0.02, "anchor x centered on the person: {:?}", fx.anchor);
+        assert!(fx.anchor[1] > 0.85, "anchor near the person's base: {:?}", fx.anchor);
+        assert!(fx.log_height > 0.3 && fx.log_height < 0.85, "log height {}", fx.log_height);
+        // Empty mask falls back to a centered anchor.
+        let empty = Mask::new(160, 120);
+        fx.trigger_for_mask(&empty, 4);
+        assert_eq!(fx.anchor, [0.5, 0.92]);
+    }
+
+    #[test]
+    fn compositor_replaces_the_person_then_restores_the_live_frame() {
+        let (live, plate, mask) = scene(160, 120);
+        let mut comp = Compositor::new();
+        let mut out = RgbFrame::new(160, 120);
+        let mut fx = KawarimiEffect::new();
+        fx.trigger_for_mask(&mask, 11);
+        fx.t = 0.55; // steady hold: no flash, no shake
+
+        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: Some(&plate), fx: &fx };
+        comp.compose(&input, &mut out);
+
+        // Where the person was (above the log, where any smoke is almost gone), the output
+        // reveals the background plate instead of the live person.
+        let revealed = out.get(80, 28);
+        let d_plate = (revealed[0] as i32 - 210).abs() + (revealed[1] as i32 - 180).abs() + (revealed[2] as i32 - 140).abs();
+        assert!(d_plate < 60, "person area should reveal the plate, got {revealed:?}");
+        assert!(revealed[1] > 150 && revealed[2] > 110, "revealed background should be beige, got {revealed:?}");
+        // Untouched background stays the live frame.
+        assert_eq!(out.get(4, 4), [30, 60, 120]);
+        // The log itself is drawn near the anchor: some pixel around the anchor is not plate nor live.
+        let anchor_px = (fx.anchor[0] * 160.0) as usize;
+        let anchor_py = (fx.anchor[1] * 120.0) as usize;
+        let mut log_pixels = 0;
+        for y in anchor_py.saturating_sub(40)..anchor_py.min(119) {
+            for x in anchor_px.saturating_sub(22)..(anchor_px + 22).min(160) {
+                let p = out.get(x, y);
+                if p != [210, 180, 140] && p != [30, 60, 120] {
+                    log_pixels += 1;
+                }
+            }
+        }
+        assert!(log_pixels > 80, "log sprite + smoke should paint pixels around the anchor: {log_pixels}");
+
+        // Once the effect finishes the live frame is restored untouched.
+        while fx.update(0.05) {}
+        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: Some(&plate), fx: &fx };
+        comp.compose(&input, &mut out);
+        assert_eq!(out.get(80, 70), [230, 90, 60], "live person returns after the effect");
+        assert_eq!(out.data, live.data);
+    }
+
+    #[test]
+    fn compositor_without_plate_keeps_the_frame_and_still_draws_the_log() {
+        let (live, _, mask) = scene(160, 120);
+        let mut comp = Compositor::new();
+        let mut out = RgbFrame::new(160, 120);
+        let mut fx = KawarimiEffect::new();
+        fx.trigger([0.5, 0.9], 0.6, 5);
+        fx.t = 0.6;
+        let input = ComposeInput { frame: &live, mask: Some(&mask), hands: &[], seal: None, plate: None, fx: &fx };
+        comp.compose(&input, &mut out);
+        assert_eq!(out.get(55, 26), [230, 90, 60], "without a plate the person pixels stay");
+        let anchor_px = 80usize;
+        let anchor_py = (0.9 * 120.0) as usize;
+        let p = out.get(anchor_px, anchor_py - 20);
+        assert_ne!(p, [230, 90, 60], "log still painted");
+    }
+
+    #[test]
+    fn flash_and_shake_decay_quickly() {
+        let mut fx = KawarimiEffect::new();
+        fx.trigger([0.5, 0.9], 0.5, 9);
+        fx.t = 0.0;
+        assert!(fx.flash_alpha() > 0.5);
+        fx.t = 0.14;
+        assert_eq!(fx.flash_alpha(), 0.0);
+        fx.t = 0.01;
+        let s = fx.shake_px(480.0);
+        assert!(s[0].abs() + s[1].abs() > 0.0);
+        fx.t = 0.6;
+        assert_eq!(fx.shake_px(480.0), [0.0, 0.0]);
+    }
+}

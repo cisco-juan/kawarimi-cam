@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/kawarimi-core", "crates/kawarimi-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Rune's forks are patched here at the workspace root (see the Rune checkout's Cargo.toml).
+# The app links against the local Rune checkout already present on this machine so it builds
+# offline; see README.md for the upstream git pin.
+[patch.crates-io]
+wgpu-hal = { path = "../../pc-agent/rune-upstream/vendor/wgpu-hal" }
+naga = { path = "../../pc-agent/rune-upstream/vendor/naga" }
+winit = { path = "../../pc-agent/rune-upstream/vendor/winit" }
+sctk-adwaita = { path = "../../pc-agent/rune-upstream/vendor/sctk-adwaita" }
+parley_engine = { path = "../../pc-agent/rune-upstream/vendor/parley_engine" }
+
+# Optimize our own crates in dev builds without touching dependency fingerprints.
+[profile.dev.package.kawarimi-core]
+opt-level = 3
+
+[profile.dev.package.kawarimi-cam]
+opt-level = 2
